@@ -27,7 +27,7 @@ param(
     [ValidateSet(720, 1080)][int]$EyeHeight = 1080,
     [string]$Fps = 'auto',
     [double]$Crf = 18,
-    [int]$MaxBitrate = 40000,
+    [int]$MaxBitrate = 36000,
     [int]$BufSize = 20000,
     [int]$TargetBitrate = 0,
     [string]$Preset = 'slower',
@@ -268,7 +268,9 @@ Write-Host ("Input : {0}x{1} (SAR {2:N3}), {3:N3} fps" -f $srcW, $srcH, $sar, $s
 Write-Host ("Format: {0}{1}, eye DAR {2:N3} -> fitted {3}x{4} in {5}x{6}, packed {7}, {8} fps" -f $(if ($layout.Full) { 'full ' } else { 'half ' }), $layout.Layout, $dar, $fitW, $fitH, $canvasW, $canvasH, $res, $fpsX264)
 
 # Read rate: both views, audio and transport overhead together must stay within 48 Mb/s.
-# tsMuxeR's --maxbitrate limits each view's clip on its own, so its cap follows the encoder's 60/40 split.
+# tsMuxeR's --maxbitrate limits each view's clip on its own, so each gets half: the sum cannot pass 48 Mb/s
+# at any moment. The larger view (60 % of the video) has to fit in its half together with the audio.
+$muxCap = 24000
 $audioKbps = 0
 $audioProbe = & $ffprobe -v error -select_streams a -show_entries stream=codec_name,profile,bit_rate -of json "$inputFull" | ConvertFrom-Json
 foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
@@ -278,13 +280,12 @@ foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
     else { $audioKbps += 640 }
 }
 $tsOverhead = 1.04
-$videoRoom = [int][math]::Floor((48000 - 400 - $audioKbps) / $tsOverhead)
+$videoRoom = [int][math]::Floor(($muxCap - 400 - $audioKbps) / $tsOverhead / 0.6)
 if ($videoRoom -lt 5000) { throw "The audio tracks need $audioKbps kb/s, which leaves too little for the video." }
 if ($MaxBitrate -gt $videoRoom) {
     Write-Warning "Video peak lowered from $MaxBitrate to $videoRoom kb/s to make room for audio and transport overhead."
     $MaxBitrate = $videoRoom
 }
-$muxCap = [int][math]::Ceiling(0.6 * $MaxBitrate * $tsOverhead + $audioKbps + 400)
 Write-Host "Limits: video peak $MaxBitrate kb/s, buffer $BufSize kbit, audio $audioKbps kb/s"
 
 if (-not $OutDir) { $OutDir = Split-Path -Parent $inputFull }

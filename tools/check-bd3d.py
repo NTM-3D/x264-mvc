@@ -34,12 +34,17 @@ def check_iso(path):
             if prev is not None and a<prev-(1<<29): off+=1<<30
             prev=a; times[k].append(((a+off)/27e6,p,b))
     allp=sorted(t for k in times for t,_,_ in times[k])
-    best=j=0
-    for i,t in enumerate(allp):
-        while t-allp[j]>1: j+=1
-        best=max(best,(i-j+1)*188*8/1e6)
-    print('  both views, peak over 1 s: %.1f Mb/s'%best)
-    if best>48: bad.append('read rate above 48 Mb/s')
+    def peak(l,win):
+        best=j=0
+        for i,t in enumerate(l):
+            while t-l[j]>=win: j+=1
+            best=max(best,(i-j+1)*188*8/1e6/win)
+        return best
+    for win in(1,.25):
+        r=peak(allp,win); print('  both views, peak over %g s: %.1f Mb/s'%(win,r))
+        if r>48.05: bad.append('read rate above 48 Mb/s over %g s'%win)
+    r=peak([t for t,_,_ in times[1]],.25)
+    if r>35.05: bad.append('second view above 35 Mb/s')
     for k,pid in((0,0x1011),(1,0x1012)):
         pcrs=[];aus=[]
         for t,p,b in times[k]:
