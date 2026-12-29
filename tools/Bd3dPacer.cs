@@ -93,7 +93,7 @@ public static class Bd3dPacer
         }
     }
 
-    public static Result Run(string path, double totalKbps, double dependentKbps)
+    public static Result Run(string path, double totalKbps, double clipKbps)
     {
         Result r = new Result();
         using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1 << 16))
@@ -145,7 +145,8 @@ public static class Bd3dPacer
             // its picture is due, or than the total rate permits. Where both clips compete, the one closer to
             // exceeding the largest distance between two clock references goes first.
             long gap = (long)Math.Ceiling(27e6 * 1504 / (totalKbps * 1000));
-            long[] own = new long[] { gap, (long)Math.Ceiling(27e6 * 1504 / (dependentKbps * 1000)) };
+            long single = (long)Math.Ceiling(27e6 * 1504 / (clipKbps * 1000));
+            long[] own = new long[] { single, single };
             const long far = long.MaxValue / 4;
             long[] next = new long[] { far, far }, clock = new long[] { far, far };
             long[] latest = new long[2], urgent = new long[2];

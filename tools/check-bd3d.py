@@ -4,9 +4,11 @@
 ISO: read rate of both views together, late pictures, clock reference gaps.
 Both: the rules for the video streams in the BDA white paper 2.B, July 2011
 (chapter 6 and Annex A): picture format, headers, slices, GOPs, prohibited units.
-Exit code 1 if a limit is broken. Usage: check-bd3d.py file.iso [file.mvc ...]"""
+With --max the read rate may be 64 Mb/s for both views and 48 for each, the most the
+format allows, instead of 48 Mb/s for both.
+Exit code 1 if a limit is broken. Usage: check-bd3d.py [--max] file.iso [file.mvc ...]"""
 import sys,collections,re
-SEC=2048;AU=6144
+SEC=2048;AU=6144;TOTAL=48
 def scan(path):
     d=open(path,'rb').read()
     pk=[];i=0;n=len(d)
@@ -215,7 +217,10 @@ def check_iso(path):
         return best
     for win in(1,.25):
         r=peak(allp,win); print('  both views, peak over %g s: %.1f Mb/s'%(win,r))
-        if r>48.05: bad.append('read rate above 48 Mb/s over %g s'%win)
+        if r>TOTAL+.05: bad.append('read rate above %d Mb/s over %g s'%(TOTAL,win))
+        for k in times:
+            r=peak([t for t,_,_ in times[k]],win)
+            if r>48.05: bad.append('view %d read at %.1f Mb/s, above 48'%(k,r))
     for k,pid in((0,0x1011),(1,0x1012)):
         pcrs=[];aus=[];size=[]
         for t,p,b in times[k]:
@@ -256,7 +261,8 @@ def check_mvc(path):
 
 if __name__=='__main__':
     fail=False
-    for path in sys.argv[1:]:
+    if '--max' in sys.argv: TOTAL=64
+    for path in [a for a in sys.argv[1:] if a!='--max']:
         print(path); bad=(check_iso if path.lower().endswith('.iso') else check_mvc)(path)
         print('  FAIL: '+'; '.join(bad) if bad else '  OK'); fail|=bool(bad)
     sys.exit(fail)

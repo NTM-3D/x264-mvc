@@ -18,12 +18,16 @@
   iso (default, needs tsMuxeR) or mvc (raw Annex B MVC stream).
 .PARAMETER Name
   Output file name without extension (default: the input name).
+.PARAMETER Target
+  disc (default): everything together stays within 48 Mb/s, the read rate of an ordinary 3D disc.
+  max: the most the Blu-ray 3D format allows, 48 Mb/s per eye and 64 Mb/s together (video 60 Mb/s, no deblocking).
+  Sets -MaxBitrate, -BufSize and -DiscRate; each of them can still be given.
 .PARAMETER MaxBitrate
-  Video peak of both eyes in kb/s. By default a value that is safe for real discs; any value you give is used as is.
+  Video peak of both eyes in kb/s (default 40000, or 60000 with -Target max); any value you give is used as is.
 .PARAMETER Split
   How the eyes share the peak: auto (each gets what its content needs), even, or a fixed percentage for the base view.
 .PARAMETER DiscRate
-  Read rate in kb/s for everything together: both eyes, audio and overhead (default 48000, what a player must support).
+  Read rate in kb/s for everything together: both eyes, audio and overhead (default 48000, or 64000 with -Target max).
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
@@ -41,11 +45,12 @@ param(
     [ValidateRange(64, 4320)][int]$EyeHeight = 1080,
     [string]$Fps = 'auto',
     [double]$Crf = 18,
-    [int]$MaxBitrate = 40000,
-    [int]$BufSize = 20000,
+    [ValidateSet('disc', 'max')][string]$Target = 'disc',
+    [int]$MaxBitrate = 0,
+    [int]$BufSize = 0,
     [int]$TargetBitrate = 0,
     [string]$Split = 'auto',
-    [int]$DiscRate = 48000,
+    [int]$DiscRate = 0,
     [string]$Preset = 'slower',
     [string]$X264 = '',
     [string]$FfmpegDir = '',
@@ -61,12 +66,19 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-Crf n] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB.mp4) unless -Format is given.'
     exit
 }
 
+# Limits of the two targets (BDA white paper 2.B, July 2011, chapter 6 and Annex A.4). In 'disc' the total is what
+# one clip may have there; 'max' uses the higher total for both clips.
+$limits = if ($Target -eq 'max') { @{ Video = 60000; Buffer = 20000; Rate = 64000 } } else { @{ Video = 40000; Buffer = 20000; Rate = 48000 } }
+$userPeak = $MaxBitrate -gt 0
+if (-not $userPeak) { $MaxBitrate = $limits.Video }
+if ($BufSize -le 0) { $BufSize = $limits.Buffer }
+if ($DiscRate -le 0) { $DiscRate = $limits.Rate }
 if ($TwoPass -and $TargetBitrate -le 0) { throw '-TwoPass needs -TargetBitrate.' }
 
 $root = $PSScriptRoot
@@ -319,8 +331,7 @@ foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
 }
 $tsOverhead = 1.04
 $videoRoom = [int][math]::Floor(($DiscRate - 800 - $audioKbps) / $tsOverhead)
-$userPeak = $PSBoundParameters.ContainsKey('MaxBitrate')
-$presetArgs = "--mvc-bluray3d --level 4.1 --keyint $keyint"
+$presetArgs = "$(if ($Target -eq 'max') { '--mvc-bluray3d-max' } else { '--mvc-bluray3d' }) --keyint $keyint"
 $rateArgs = ''
 if ($NoLimits) {
     $muxLimit = ''
@@ -335,10 +346,13 @@ if (-not $NoLimits -or $userPeak) {
     $rateArgs = "--mvc-split $Split --mvc-combined-vbv-maxrate $MaxBitrate --mvc-combined-vbv-bufsize $BufSize"
     if (-not $NoLimits -and $MaxBitrate -gt $videoRoom) {
         $DiscRate = $needed
-        Write-Warning "A video peak of $MaxBitrate kb/s needs a read rate of $needed kb/s; a standard player reads 48000 from a disc."
+        Write-Warning "A video peak of $MaxBitrate kb/s needs a read rate of $needed kb/s, above the $($limits.Rate) of -Target $Target."
     }
-    # Each clip may use the whole rate; the pacer sets the final times, so this cap makes nothing late.
-    $muxLimit = if ($NoLimits) { '' } else { "--maxbitrate=$DiscRate" }
+    # One clip may use the whole rate, up to 48 Mb/s; the pacer sets the final times, so this cap makes nothing late.
+    $clipRate = if ($DiscRate -le 64000) { [math]::Min($DiscRate, 48000) } else { $DiscRate }
+    $muxLimit = if ($NoLimits) { '' } else { "--maxbitrate=$clipRate" }
+    # tsMuxeR sends pictures 500 ms ahead. Above 48 Mb/s that would overfill the player's 30 Mbit buffer.
+    if ($muxLimit -and $DiscRate -gt 48000) { $muxLimit += ' --vbv-len=300' }
     Write-Host "Video peak $MaxBitrate kb/s, buffer $BufSize kbit, audio $audioKbps kb/s"
 }
 else { Write-Host 'No bitrate limits' }
@@ -485,7 +499,7 @@ try {
     if ($muxExit -ne 0 -or -not (Test-Path -LiteralPath $finalIso)) { $failed = $true; throw "tsMuxeR failed. Files kept in $temp" }
     if (-not $NoLimits) {
         Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs')
-        try { $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $DiscRate) } catch { $failed = $true; throw }
+        try { $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $clipRate) } catch { $failed = $true; throw }
         Write-Host ("Read rate held to {0} kb/s for both eyes together; {1:P1} of the packets sent earlier, by at most {2:N0} ms (start {3:N0} ms)" -f $DiscRate, ($pace.Moved / $pace.Packets), $pace.LargestShiftMs, $pace.StartShiftMs)
     }
     (Get-Content (Join-Path $temp 'encode.log') -ErrorAction SilentlyContinue) -match 'kb/s total' | Out-Host
