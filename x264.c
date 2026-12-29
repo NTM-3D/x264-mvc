@@ -994,11 +994,12 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "      --mvc-dependent-vbv-maxrate <kbps>  Dependent-view VBV peak (default: base peak)\n" );
     H0( "      --mvc-dependent-vbv-bufsize <kbit>  Dependent-view VBV buffer (default: base buffer)\n" );
     H0( "      --mvc-no-inter            Disable cross-view prediction for all picture types\n" );
-    H0( "      --mvc-inter               Enable cross-view prediction for all types (default)\n" );
+    H0( "      --mvc-inter               Enable cross-view prediction for all types (default: I and P)\n" );
     H0( "      --mvc-no-inter-i/p/b      Disable I, P, or B cross-view prediction individually\n" );
     H0( "      --mvc-inter-i/p/b         Re-enable I, P, or B individually\n" );
     H0( "      --mvc-no-joint-ratecontrol  Retain separate target rates in MVC pass 2\n" );
     H0( "      --mvc-rc-trace <csv>       Log completed picture-pair sizes and combined CPB fill\n" );
+    H0( "      --mvc-combined-bitrate <kbps>      Average bitrate target for both views together\n" );
     H0( "      --mvc-combined-vbv-maxrate <kbps>  Combined elementary-stream peak rate\n" );
     H0( "      --mvc-combined-vbv-bufsize <kbit>  Combined elementary-stream CPB size\n" );
     H0( "      MVC --pass 1/2 uses --stats.base and --stats.dependent; pass 1 emits no video\n" );
@@ -1058,6 +1059,7 @@ typedef enum
     OPT_MVC_NO_INTER_B,
     OPT_MVC_NO_JOINT_RATECONTROL,
     OPT_MVC_RC_TRACE,
+    OPT_MVC_COMBINED_BITRATE,
     OPT_MVC_COMBINED_VBV_MAXRATE,
     OPT_MVC_COMBINED_VBV_BUFSIZE,
     OPT_MVC_SERIAL,
@@ -1084,6 +1086,7 @@ static struct option long_options[] =
     { "mvc-no-inter-b",       no_argument,       NULL, OPT_MVC_NO_INTER_B },
     { "mvc-no-joint-ratecontrol", no_argument, NULL, OPT_MVC_NO_JOINT_RATECONTROL },
     { "mvc-rc-trace", required_argument, NULL, OPT_MVC_RC_TRACE },
+    { "mvc-combined-bitrate", required_argument, NULL, OPT_MVC_COMBINED_BITRATE },
     { "mvc-combined-vbv-maxrate", required_argument, NULL, OPT_MVC_COMBINED_VBV_MAXRATE },
     { "mvc-combined-vbv-bufsize", required_argument, NULL, OPT_MVC_COMBINED_VBV_BUFSIZE },
     { "mvc-serial",           no_argument,       NULL, OPT_MVC_SERIAL },
@@ -1508,7 +1511,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
 
     memset( &input_opt, 0, sizeof(cli_input_opt_t) );
     memset( &output_opt, 0, sizeof(cli_output_opt_t) );
-    opt->mvc.prediction_mask = 7;
+    opt->mvc.prediction_mask = 3;
     input_opt.bit_depth = 8;
     input_opt.input_range = input_opt.output_range = param->vui.b_fullrange = RANGE_AUTO;
     int output_csp = defaults.i_csp;
@@ -1587,6 +1590,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
             case OPT_MVC_NO_INTER_B: b_mvc_option = 1; opt->mvc.prediction_mask &= ~4U; break;
             case OPT_MVC_NO_JOINT_RATECONTROL: b_mvc_option = 1; opt->mvc.no_joint_ratecontrol = 1; break;
             case OPT_MVC_RC_TRACE: b_mvc_option = 1; opt->mvc.rc_trace_filename = optarg; break;
+            case OPT_MVC_COMBINED_BITRATE:
             case OPT_MVC_COMBINED_VBV_MAXRATE:
             case OPT_MVC_COMBINED_VBV_BUFSIZE:
             {
@@ -1597,7 +1601,8 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 FAIL_IF_ERROR( errno || !optarg[0] || *end || value<1 || value>1000000,
                                "invalid combined MVC VBV parameter `%s'\n", optarg );
                 b_mvc_option=1;
-                if(c==OPT_MVC_COMBINED_VBV_MAXRATE) opt->mvc.combined_vbv_maxrate=value;
+                if(c==OPT_MVC_COMBINED_BITRATE) opt->mvc.combined_bitrate=value;
+                else if(c==OPT_MVC_COMBINED_VBV_MAXRATE) opt->mvc.combined_vbv_maxrate=value;
                 else opt->mvc.combined_vbv_bufsize=value;
                 break;
             }

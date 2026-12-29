@@ -5,6 +5,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "x264.h"
-int x264_mvc_write_nals( FILE *out, const x264_nal_t *nal, int count,
-                         int dependent, int level_idc, unsigned prediction_mask );
+int x264_mvc_write_au( FILE *out, FILE *depout, const x264_nal_t *base, int base_count,
+                       const x264_nal_t *dep, int dep_count, int level_idc, unsigned mask );
 #endif

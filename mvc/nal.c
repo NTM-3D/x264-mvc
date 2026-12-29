@@ -121,44 +121,88 @@ static int mvc_write_subset_sps( FILE *file, const uint8_t *ebsp, size_t len,
     free( w.data );
     return error ? -1 : 0;
 }
-int x264_mvc_write_nals( FILE *out, const x264_nal_t *nals, int count,
-                         int dependent, int level_idc, unsigned mask )
+static int mvc_nal_bounds( const x264_nal_t *nal, const uint8_t **p, size_t *sc, size_t *n )
 {
-    if( !out || (!nals && count) ) return -1;
-    for( int i = 0; i < count; ++i )
+    *p = nal->p_payload;
+    *n = nal->i_payload;
+    if( !*p || *n < 5 ) return -1;
+    *sc = (*p)[2] == 1 ? 3 : ((*p)[3] == 1 ? 4 : 0);
+    return (*sc && *n > *sc) ? 0 : -1;
+}
+/* Prefix NAL (type 14) carrying the MVC header of the base-view picture that follows. */
+static int mvc_write_prefix( FILE *out, uint8_t ref_idc_bits, int idr, int inter_view )
+{
+    uint8_t hdr[4] = { (ref_idc_bits & 0xe0) | 14, 0, 0, 0 };
+    unsigned ext = ((idr ? 0U : 1U) << 22) | ((idr ? 1U : 0U) << 2) | ((inter_view ? 1U : 0U) << 1) | 1U;
+    hdr[1] = ext >> 16; hdr[2] = ext >> 8; hdr[3] = ext;
+    return mvc_start( out ) || mvc_write( out, hdr, 4 );
+}
+static int mvc_write_dep_param( FILE *out, const x264_nal_t *nal, int level_idc, unsigned mask )
+{
+    const uint8_t *p; size_t sc, n;
+    if( mvc_nal_bounds( nal, &p, &sc, &n ) ) return -1;
+    if( (p[sc] & 31) == 7 )
+        return mvc_write_subset_sps( out, p+sc+1, n-sc-1, level_idc, mask, (p[sc] & 0xe0) | 15 );
+    return mvc_write( out, p, n );
+}
+int x264_mvc_write_au( FILE *out, FILE *depout, const x264_nal_t *base, int base_count,
+                       const x264_nal_t *dep, int dep_count, int level_idc, unsigned mask )
+{
+    if( !out || !depout || (!base && base_count) || (!dep && dep_count) ) return -1;
+    int params_done = 0, prefix_done = 0, has_params = 0;
+    for( int i = 0; i < dep_count; ++i )
     {
-        const uint8_t *p = nals[i].p_payload;
-        size_t n = nals[i].i_payload;
-        if( !p || n < 5 ) return -1;
-        size_t sc = p[2] == 1 ? 3 : (p[3] == 1 ? 4 : 0);
-        if( !sc || n <= sc ) return -1;
-        if( !dependent )
-        {
-            if( mvc_write( out, p, n ) ) return -1;
-            continue;
-        }
+        const uint8_t *p; size_t sc, n;
+        if( mvc_nal_bounds( &dep[i], &p, &sc, &n ) ) return -1;
+        if( (p[sc] & 31) == 7 ) has_params = 1;
+    }
+    for( int i = 0; i < base_count; ++i )
+    {
+        const uint8_t *p; size_t sc, n;
+        if( mvc_nal_bounds( &base[i], &p, &sc, &n ) ) return -1;
         uint8_t type = p[sc] & 31;
-        if( type == 7 )
+        if( depout == out && type != 9 && type != 7 && type != 8 && has_params && !params_done )
         {
-            if( mvc_write_subset_sps( out, p+sc+1, n-sc-1, level_idc, mask,
-                                      (p[sc] & 0xe0) | 15 ) ) return -1;
+            /* The subset SPS and its PPS directly follow the base-view parameter sets. */
+            for( int j = 0; j < dep_count; ++j )
+            {
+                const uint8_t *q; size_t qsc, qn;
+                if( mvc_nal_bounds( &dep[j], &q, &qsc, &qn ) ) return -1;
+                uint8_t t = q[qsc] & 31;
+                if( (t == 7 || t == 8) && mvc_write_dep_param( out, &dep[j], level_idc, mask ) ) return -1;
+            }
+            params_done = 1;
         }
-        else if( type == 1 || type == 5 )
+        if( depout == out && (type == 1 || type == 5) && !prefix_done )
+        {
+            if( mvc_write_prefix( out, p[sc], type == 5, !!mask ) ) return -1;
+            prefix_done = 1;
+        }
+        if( mvc_write( out, p, n ) ) return -1;
+    }
+    if( depout != out && has_params )
+        for( int j = 0; j < dep_count; ++j )
+        {
+            const uint8_t *q; size_t qsc, qn;
+            if( mvc_nal_bounds( &dep[j], &q, &qsc, &qn ) ) return -1;
+            uint8_t t = q[qsc] & 31;
+            if( (t == 7 || t == 8) && mvc_write_dep_param( depout, &dep[j], level_idc, mask ) ) return -1;
+        }
+    for( int i = 0; i < dep_count; ++i )
+    {
+        const uint8_t *p; size_t sc, n;
+        if( mvc_nal_bounds( &dep[i], &p, &sc, &n ) ) return -1;
+        uint8_t type = p[sc] & 31;
+        if( type == 1 || type == 5 )
         {
             uint8_t header = (p[sc] & 0xe0) | 20;
             unsigned ext = ((type == 1 ? 1U : 0U) << 22) |
                             (1U << 6) | ((type == 5 ? 1U : 0U) << 2) | 1U;
             const uint8_t mvc_hdr[3] = { ext >> 16, ext >> 8, ext };
-            if( mvc_start(out) || mvc_write(out,&header,1) ||
-                mvc_write(out,mvc_hdr,3) || mvc_write(out,p+sc+1,n-sc-1) ) return -1;
+            if( mvc_start(depout) || mvc_write(depout,&header,1) ||
+                mvc_write(depout,mvc_hdr,3) || mvc_write(depout,p+sc+1,n-sc-1) ) return -1;
         }
-        else if( type == 8 )
-        {
-            if( mvc_write( out, p, n ) ) return -1;
-        }
-        /* AUD and SEI for the access unit belong to the base view.
-         * Suppress redundant dependent-view copies. */
-        else if( type == 6 || type == 9 ) continue;
+        else if( type == 6 || type == 9 || type == 7 || type == 8 ) continue;
         else return -1;
     }
     return 0;

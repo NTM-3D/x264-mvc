@@ -103,10 +103,9 @@ void x264_sps_init( x264_sps_t *sps, int i_id, x264_param_t *param )
     int csp = param->i_csp & X264_CSP_MASK;
 
     sps->i_id = i_id;
-    /* x264-mvc: the subset SPS describes a *two-view* access unit.  Its
-     * VUI DPB/reorder limits count view components rather than AVC pictures.
-     * Do not change the per-view encoder's internal buffer sizing: only the
-     * serialized subset-SPS values must be doubled. */
+    /* x264-mvc: the dependent-view SPS is serialized as the subset SPS.  Its
+     * VUI must not carry timing, HRD or pic_struct data (H.7.4.2.1.1); those
+     * apply to the base view only.  Internal DPB sizing stays per view. */
     sps->b_mvc_dependent = param->b_mvc_force_high && i_id != 0;
     sps->i_mb_width = ( param->i_width + 15 ) / 16;
     sps->i_mb_height= ( param->i_height + 15 ) / 16;
@@ -379,6 +378,10 @@ void x264_sps_write( bs_t *s, x264_sps_t *sps )
     bs_write1( s, sps->b_vui );
     if( sps->b_vui )
     {
+        int b_mvc_subset = sps->b_mvc_dependent;
+        int b_timing_info = !b_mvc_subset && sps->vui.b_timing_info_present;
+        int b_nal_hrd = !b_mvc_subset && sps->vui.b_nal_hrd_parameters_present;
+        int b_vcl_hrd = !b_mvc_subset && sps->vui.b_vcl_hrd_parameters_present;
         bs_write1( s, sps->vui.b_aspect_ratio_info_present );
         if( sps->vui.b_aspect_ratio_info_present )
         {
@@ -432,16 +435,16 @@ void x264_sps_write( bs_t *s, x264_sps_t *sps )
             bs_write_ue( s, sps->vui.i_chroma_loc_bottom );
         }
 
-        bs_write1( s, sps->vui.b_timing_info_present );
-        if( sps->vui.b_timing_info_present )
+        bs_write1( s, b_timing_info );
+        if( b_timing_info )
         {
             bs_write32( s, sps->vui.i_num_units_in_tick );
             bs_write32( s, sps->vui.i_time_scale );
             bs_write1( s, sps->vui.b_fixed_frame_rate );
         }
 
-        bs_write1( s, sps->vui.b_nal_hrd_parameters_present );
-        if( sps->vui.b_nal_hrd_parameters_present )
+        bs_write1( s, b_nal_hrd );
+        if( b_nal_hrd )
         {
             bs_write_ue( s, sps->vui.hrd.i_cpb_cnt - 1 );
             bs_write( s, 4, sps->vui.hrd.i_bit_rate_scale );
@@ -458,12 +461,12 @@ void x264_sps_write( bs_t *s, x264_sps_t *sps )
             bs_write( s, 5, sps->vui.hrd.i_time_offset_length );
         }
 
-        bs_write1( s, sps->vui.b_vcl_hrd_parameters_present );
+        bs_write1( s, b_vcl_hrd );
 
-        if( sps->vui.b_nal_hrd_parameters_present || sps->vui.b_vcl_hrd_parameters_present )
+        if( b_nal_hrd || b_vcl_hrd )
             bs_write1( s, 0 );   /* low_delay_hrd_flag */
 
-        bs_write1( s, sps->vui.b_pic_struct_present );
+        bs_write1( s, !b_mvc_subset && sps->vui.b_pic_struct_present );
         bs_write1( s, sps->vui.b_bitstream_restriction );
         if( sps->vui.b_bitstream_restriction )
         {
@@ -472,8 +475,8 @@ void x264_sps_write( bs_t *s, x264_sps_t *sps )
             bs_write_ue( s, sps->vui.i_max_bits_per_mb_denom );
             bs_write_ue( s, sps->vui.i_log2_max_mv_length_horizontal );
             bs_write_ue( s, sps->vui.i_log2_max_mv_length_vertical );
-            bs_write_ue( s, sps->vui.i_num_reorder_frames * (sps->b_mvc_dependent ? 2 : 1) );
-            bs_write_ue( s, sps->vui.i_max_dec_frame_buffering * (sps->b_mvc_dependent ? 2 : 1) );
+            bs_write_ue( s, sps->vui.i_num_reorder_frames );
+            bs_write_ue( s, sps->vui.i_max_dec_frame_buffering );
         }
     }
 

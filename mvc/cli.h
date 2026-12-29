@@ -24,6 +24,7 @@ typedef struct {
     int dependent_bitrate;
     int dependent_vbv_maxrate;
     int dependent_vbv_bufsize;
+    int combined_bitrate; /* ABR target for both views together, kbps */
     int combined_vbv_maxrate; /* aggregate elementary-stream peak, kbps */
     int combined_vbv_bufsize; /* aggregate elementary-stream CPB, kbit */
 } x264_mvc_cli_opts_t;

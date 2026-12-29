@@ -3,7 +3,6 @@
 #include "cli.h"
 #include "nal.h"
 #include "joint_rc.h"
-#include "shared_vbv.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,11 +12,13 @@
 #include "../common/osdep.h"
 #include "../common/cpu.h"
 
-typedef struct { x264_t *encoder; x264_param_t param; int level; } mvc_view_t;
+#define MVC_MIN( a, b ) ((a) < (b) ? (a) : (b))
+
+typedef struct { x264_t *encoder; x264_param_t param; int level; char dump[1024]; } mvc_view_t;
 
 static int mvc_open( mvc_view_t *view, const x264_param_t *source, unsigned mask,
                      int dependent, const x264_mvc_cli_opts_t *opt, int width, int height, int view_threads,
-                     const char *stats_path, int bitrate, const x264_mvc_joint_plan_t *plan, x264_mvc_shared_vbv_t *shared )
+                     const char *stats_path, int bitrate, const x264_mvc_joint_plan_t *plan )
 {
     view->param = *source;
     x264_param_t *p = &view->param;
@@ -48,8 +49,15 @@ static int mvc_open( mvc_view_t *view, const x264_param_t *source, unsigned mask
         if( opt->dependent_vbv_bufsize )
             p->rc.i_vbv_buffer_size = opt->dependent_vbv_bufsize;
     }
-    p->mvc_shared_vbv = shared;
-    p->mvc_view_index = dependent;
+    if( dependent && p->psz_dump_yuv )
+    {
+        /* One reconstruction file per view: name.yuv and name.1.yuv */
+        size_t n = strlen( p->psz_dump_yuv );
+        const char *ext = n > 4 && !strcmp( p->psz_dump_yuv + n - 4, ".yuv" ) ? ".yuv" : "";
+        if( n + 3 > sizeof(view->dump) ) return -1;
+        snprintf( view->dump, sizeof(view->dump), "%.*s.1%s", (int)(n - strlen( ext )), p->psz_dump_yuv, ext );
+        p->psz_dump_yuv = view->dump;
+    }
     p->i_width = width;
     p->i_height = height;
     p->i_csp = X264_CSP_I420;
@@ -78,9 +86,13 @@ static int mvc_open( mvc_view_t *view, const x264_param_t *source, unsigned mask
     p->b_sliced_threads = 1;
     p->i_bframe_adaptive = X264_B_ADAPT_NONE;
     p->i_scenecut_threshold = 0;
-    /* Preserve x264's native frame threading. Slice threading remains an
-     * explicit stock CLI option, rather than a compulsory MVC fallback. */
-    p->i_threads = view_threads;
+    /* With slice threading the slice count IS the thread count. Blu-ray wants
+     * four slices per picture; never let the CPU count decide this. */
+    int slices = p->i_slice_count > 0 ? p->i_slice_count : 4;
+    if( p->b_bluray_compat )
+        slices = 4;
+    p->i_threads = p->b_bluray_compat || p->i_slice_count > 0 ? slices : MVC_MIN( view_threads, slices );
+    p->i_slice_count = 0;
     if( dependent && mask ) p->analyse.i_weighted_pred = X264_WEIGHTP_NONE;
     if( p->b_interlaced || p->b_fake_interlaced ||
         p->i_frame_reference > 8 || p->i_dpb_size > 8 ||
@@ -111,7 +123,7 @@ static void mvc_copy_region( x264_picture_t *dst, const x264_picture_t *src,
                     w/div );
     }
 }
-static int mvc_headers( mvc_view_t *view, FILE *out, int dependent, unsigned mask )
+static int mvc_headers( mvc_view_t *view )
 {
     x264_nal_t *nals = NULL;
     int count = 0, level = 40;
@@ -122,8 +134,10 @@ static int mvc_headers( mvc_view_t *view, FILE *out, int dependent, unsigned mas
         int sc = p[2] == 1 ? 3 : 4;
         if( nals[i].i_payload > sc + 3 ) level = p[sc+3];
     }
+    /* Nothing is written here: parameter sets are repeated at every IDR, and
+     * emitting them early would put them ahead of the first AU delimiter. */
     view->level = level;
-    return x264_mvc_write_nals( out, nals, count, dependent, level, mask );
+    return 0;
 }
 /* MVC picture-pipeline threading: x264 owns intra-view frame threading.
  * The dependent worker consumes immutable, bounded snapshots of base picture
@@ -197,9 +211,11 @@ static mvc_job_t *mvc_job_create( const mvc_view_t *base, int base_size,
         if( recon->img.i_plane < 2 || recon->img.i_plane > 3 ||
             !recon->img.plane[0] || !recon->img.plane[1] ||
             (recon->img.i_plane == 3 && !recon->img.plane[2]) ||
-            x264_picture_alloc( &job->reference, recon->img.i_csp, width, height ) ) goto fail;
+            x264_picture_alloc( &job->reference, recon->img.i_csp, (width+15)&~15, (height+15)&~15 ) ) goto fail;
         job->have_reference = 1;
-        mvc_picture_planes_copy( &job->reference, recon, width, height );
+        /* All coded macroblocks, including those cropped from display (1080p is
+         * coded as 1088 lines): decoders predict from them too. */
+        mvc_picture_planes_copy( &job->reference, recon, (width+15)&~15, (height+15)&~15 );
         job->reference.i_pts = recon->i_pts;
     }
     if( base_size && !stats_only )
@@ -240,9 +256,21 @@ typedef struct {
     unsigned mask;
     int level;
     int64_t written;
-    x264_mvc_hrd_t hrd;
-    int combined_hrd;
+    x264_mvc_hrd_t hrd, view_hrd[2];
+    int combined_hrd, view_vbv;
+    int64_t violations;
+    double view_bits[2], peak_bits;
 } mvc_pair_state_t;
+
+static void mvc_account( mvc_pair_state_t *s, x264_mvc_hrd_t *h, const char *name, size_t bytes )
+{
+    if( !x264_mvc_hrd_commit( h, bytes ) )
+        return;
+    if( s->violations++ < 5 )
+        fprintf( stderr, "x264 MVC [error]: %s buffer underflow at pair %" PRId64 " (%.0f bits short)\n",
+                 name, s->written, -h->fill_bits );
+    h->fill_bits = 0; /* keep measuring the rest of the stream */
+}
 
 static void mvc_pair_destroy( mvc_pair_state_t *s )
 {
@@ -299,20 +327,28 @@ static int mvc_pair_feed( mvc_pair_state_t *s, x264_picture_t *input )
                  base_job->base_meta.b_keyframe, dep_meta.b_keyframe );
         return -1;
     }
-    if( !s->stats_only && s->combined_hrd &&
-        x264_mvc_hrd_commit( &s->hrd, (size_t)base_job->base_size + (size_t)size ) )
+    if( !s->stats_only )
     {
-        fprintf(stderr,"x264 MVC [error]: combined elementary-stream CPB exceeded at pair %" PRId64
-                       " (remaining %.0f bits); encoding aborted\n", s->written, s->hrd.fill_bits);
-        return -1;
+        /* Count the MVC NAL headers too: prefix NAL, and 3 bytes per slice. */
+        size_t bytes[2] = { (size_t)base_job->base_size + 8, (size_t)size + 3 * (size_t)dep_count };
+        if( s->view_vbv )
+        {
+            mvc_account( s, &s->view_hrd[0], "base view", bytes[0] );
+            mvc_account( s, &s->view_hrd[1], "dependent view", bytes[1] );
+        }
+        if( s->combined_hrd )
+            mvc_account( s, &s->hrd, "combined", bytes[0] + bytes[1] );
+        s->view_bits[0] += 8. * bytes[0];
+        s->view_bits[1] += 8. * bytes[1];
+        s->peak_bits = fmax( s->peak_bits, 8. * (bytes[0] + bytes[1]) );
     }
     if( s->trace && fprintf( s->trace, "%" PRId64 ",%d,%d,%d,%.3f\n",
             s->written, base_job->base_size, size, base_job->base_size + size,
             s->combined_hrd ? s->hrd.fill_bits / 1000.0 : -1.0 ) < 0 )
         return -1;
     if( !s->stats_only &&
-        (x264_mvc_write_nals( s->out, base_job->nals, base_job->nal_count, 0, 40, s->mask ) ||
-         x264_mvc_write_nals( s->depout, dep_nals, dep_count, 1, s->level, s->mask )) )
+        x264_mvc_write_au( s->out, s->depout, base_job->nals, base_job->nal_count,
+                           dep_nals, dep_count, s->level, s->mask ) )
         return -1;
     s->pending_head = base_job->next;
     if( !s->pending_head ) s->pending_tail = NULL;
@@ -444,6 +480,55 @@ static int mvc_pipeline_finish( mvc_pipeline_t *pipe )
 }
 #endif
 
+/* Divide a combined limit. Unset views get 60 % (base) or what is left. */
+static int mvc_split( int *base, int *dep, int total )
+{
+    if( *base <= 0 )
+        *base = *dep > 0 ? total - *dep : (int)(total * .6 + .5);
+    if( *dep <= 0 )
+        *dep = total - *base;
+    if( *base > 0 && *dep > 0 && (int64_t)*base + *dep <= total )
+        return 0;
+    fprintf( stderr, "x264 MVC: per-view limits do not fit in the combined limit %d\n", total );
+    return -1;
+}
+
+/* Blu-ray 3D limits. --bluray-compat must never yield a stream outside them. */
+static int mvc_bluray_limits( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, int h )
+{
+    double fps = (double)p->i_fps_num / p->i_fps_den;
+    int film = fabs( fps - 24 ) < .001 || fabs( fps - 24000./1001 ) < .001;
+    int fast = fabs( fps - 50 ) < .001 || fabs( fps - 60000./1001 ) < .001;
+    if( !(w == 1920 && h == 1080 && film) && !(w == 1280 && h == 720 && (film || fast)) )
+    {
+        fprintf( stderr, "x264 MVC: Blu-ray 3D allows 1920x1080 at 23.976/24 and 1280x720 at 23.976/24/50/59.94, not %dx%d at %.3f\n", w, h, fps );
+        return -1;
+    }
+    if( o->prediction_mask & 4 )
+    {
+        fprintf( stderr, "x264 MVC: B-picture inter-view prediction does not decode correctly; not allowed for Blu-ray\n" );
+        return -1;
+    }
+    if( !o->combined_vbv_maxrate )
+    {
+        o->combined_vbv_maxrate = 40000;
+        o->combined_vbv_bufsize = 30000;
+    }
+    if( o->combined_vbv_maxrate > 60000 || p->rc.i_vbv_max_bitrate > 40000 || p->rc.i_vbv_buffer_size > 30000 ||
+        o->dependent_vbv_maxrate > 40000 || o->dependent_vbv_bufsize > 30000 || o->combined_vbv_bufsize > 60000 )
+    {
+        fprintf( stderr, "x264 MVC: Blu-ray 3D peak is at most 40000 kb/s (30000 kbit buffer) per view and 60000 kb/s combined\n" );
+        return -1;
+    }
+    if( p->i_level_idc <= 0 || p->i_level_idc > 41 )
+        p->i_level_idc = 41;
+    int dpb = MVC_MIN( 6, 32768 / (((w+15)/16) * ((h+15)/16)) );
+    p->i_frame_reference = MVC_MIN( p->i_frame_reference, dpb );
+    p->i_dpb_size = MVC_MIN( p->i_dpb_size, dpb );
+    p->i_keyint_max = MVC_MIN( p->i_keyint_max, (int)(fps + .5) );
+    return 0;
+}
+
 int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *opt,
                          x264_mvc_read_picture reader, void *opaque )
 {
@@ -455,7 +540,7 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     char *base_stats = NULL, *dep_stats = NULL;
     x264_mvc_joint_plan_t plan = {0};
     x264_mvc_hrd_t aggregate = {0};
-    x264_mvc_shared_vbv_t *shared = NULL;
+    x264_mvc_cli_opts_t view_opt;
     int combined_hrd = 0;
 #if HAVE_THREAD
     mvc_pipeline_t pipeline = {0};
@@ -468,10 +553,25 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     mvc_pair_state_t pair = {0};
     if( !param || !opt || !reader || !opt->enabled ) goto done;
     if( param->rc.b_stat_write && param->rc.b_stat_read ) goto done;
+    view_opt = *opt;
+    opt = &view_opt;
     if( !!opt->combined_vbv_maxrate != !!opt->combined_vbv_bufsize )
     {
         fprintf(stderr,"x264 MVC: combined VBV requires both --mvc-combined-vbv-* options\n");
         goto done;
+    }
+    x264_param_t source = *param;
+    if( opt->combined_bitrate )
+    {
+        if( opt->dependent_bitrate )
+        {
+            fprintf( stderr, "x264 MVC: --mvc-combined-bitrate and --mvc-dependent-bitrate exclude each other\n" );
+            goto done;
+        }
+        source.rc.i_rc_method = X264_RC_ABR;
+        source.rc.i_bitrate = 0;
+        if( mvc_split( &source.rc.i_bitrate, &view_opt.dependent_bitrate, opt->combined_bitrate ) ) goto done;
+        param = &source;
     }
     stats_only = param->rc.b_stat_write;
     if( stats_only || param->rc.b_stat_read )
@@ -517,6 +617,9 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
         settings.i_timebase_num = settings.i_fps_den;
         settings.i_timebase_den = settings.i_fps_num;
     }
+    if( opt->prediction_mask & 4 )
+        fprintf( stderr, "x264 MVC [warning]: B-picture inter-view prediction is known to decode incorrectly\n" );
+    if( settings.b_bluray_compat && mvc_bluray_limits( &settings, &view_opt, w, h ) ) goto done;
     /* Separate per-eye and aggregate buffers share the same nominal fps. */
     if( opt->combined_vbv_maxrate && settings.i_fps_num && settings.i_fps_den &&
         !param->rc.b_stat_write )
@@ -528,46 +631,26 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     if( opt->requested_frames ) settings.i_frame_total = opt->requested_frames;
     else if( opt->layout == 2 && settings.i_frame_total > 0 ) settings.i_frame_total /= 2;
     if( !stats_only && !opt->output_filename ) goto done;
-    /* The two encoders retain their own native x264 VBV checks, but draw
-     * from a single mutex-protected credit pool. No fixed buffer partition:
-     * a view returns unused credit when its frame finishes, so its partner
-     * and subsequent frames can use that capacity. */
     if( combined_hrd )
     {
-        int base_peak = settings.rc.i_vbv_max_bitrate;
-        int dep_peak = opt->dependent_vbv_maxrate ? opt->dependent_vbv_maxrate : base_peak;
-        int base_buf = settings.rc.i_vbv_buffer_size;
-        int dep_buf = opt->dependent_vbv_bufsize ? opt->dependent_vbv_bufsize : base_buf;
-        /* The aggregate settings can be the only VBV options supplied.
-         * In that case give each native controller the *full* upper bound;
-         * shared reservations coordinate actual usage between the eyes. */
-        if( base_peak <= 0 ) settings.rc.i_vbv_max_bitrate = base_peak = opt->combined_vbv_maxrate;
-        if( base_buf <= 0 ) settings.rc.i_vbv_buffer_size = base_buf = opt->combined_vbv_bufsize;
-        if( dep_peak <= 0 ) dep_peak = base_peak;
-        if( dep_buf <= 0 ) dep_buf = base_buf;
-
-        int rate_base = target_base ? target_base : settings.rc.i_bitrate;
-        int rate_dep = target_dep ? target_dep :
-            (opt->dependent_bitrate ? opt->dependent_bitrate : settings.rc.i_bitrate);
+        /* Give each view a fixed part of the combined budget. x264 keeps every
+         * view inside its own buffer, and as the parts never add up to more
+         * than the total, the combined stream cannot exceed its limits. */
+        int *rate = &settings.rc.i_vbv_max_bitrate, *buf = &settings.rc.i_vbv_buffer_size;
+        if( mvc_split( rate, &view_opt.dependent_vbv_maxrate, opt->combined_vbv_maxrate ) ||
+            mvc_split( buf, &view_opt.dependent_vbv_bufsize, opt->combined_vbv_bufsize ) )
+            goto done;
+        int dep_rate = target_dep ? target_dep : view_opt.dependent_bitrate ? view_opt.dependent_bitrate : settings.rc.i_bitrate;
+        int base_rate = target_base ? target_base : settings.rc.i_bitrate;
         if( settings.rc.i_rc_method == X264_RC_ABR &&
-            ((int64_t)rate_base + rate_dep > opt->combined_vbv_maxrate) )
+            (base_rate > *rate || dep_rate > view_opt.dependent_vbv_maxrate) )
         {
-            fprintf(stderr,"x264 MVC: requested sum of view targets exceeds aggregate VBV peak\n");
+            fprintf( stderr, "x264 MVC: average bitrate (%d+%d kb/s) is above the per-view peak (%d+%d kb/s)\n",
+                     base_rate, dep_rate, *rate, view_opt.dependent_vbv_maxrate );
             goto done;
         }
-        shared = x264_mvc_shared_vbv_create( opt->combined_vbv_maxrate,
-                      opt->combined_vbv_bufsize,
-                      (double)settings.i_fps_num/settings.i_fps_den );
-        if( !shared ) goto done;
-        if( plan.frames && x264_mvc_shared_vbv_set_forecast( shared, plan.future_headroom,
-                                                              plan.frames ) )
-        {
-            fprintf(stderr,"x264 MVC: could not initialize predictive shared-VBV forecast\n");
-            goto done;
-        }
-        fprintf(stderr,"x264 MVC: native x264 per-view VBV coordinated by dynamic shared "
-                       "buffer (%d kb/s, %d kbit; frame-thread reservations)\n",
-                opt->combined_vbv_maxrate, opt->combined_vbv_bufsize);
+        fprintf( stderr, "x264 MVC: peak %d+%d kb/s, buffer %d+%d kbit (base+dependent)\n",
+                 *rate, view_opt.dependent_vbv_maxrate, *buf, view_opt.dependent_vbv_bufsize );
     }
     if( opt->rc_trace_filename && !stats_only )
     {
@@ -603,8 +686,8 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     int dep_threads = thread_budget > 1 ? thread_budget / 2 : 1;
     fprintf( stderr, "x264 MVC: total frame/slice workers %d (base %d, dependent %d)\n",
              thread_budget, base_threads, dep_threads );
-    if( mvc_open( &base, &settings, opt->prediction_mask, 0, opt, w, h, base_threads, base_stats, target_base, &plan, shared ) ||
-        mvc_open( &dependent, &settings, opt->prediction_mask, 1, opt, w, h, dep_threads, dep_stats, target_dep, &plan, shared ) ) goto done;
+    if( mvc_open( &base, &settings, opt->prediction_mask, 0, &view_opt, w, h, base_threads, base_stats, target_base, &plan ) ||
+        mvc_open( &dependent, &settings, opt->prediction_mask, 1, &view_opt, w, h, dep_threads, dep_stats, target_dep, &plan ) ) goto done;
     if( x264_picture_alloc( &src, X264_CSP_I420, srcw, srch ) ) goto done;
     allocated = 1;
     if( x264_picture_alloc( &src_right, X264_CSP_I420, srcw, srch ) ) goto done;
@@ -620,8 +703,13 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     pair.stats_only = stats_only;
     pair.trace = trace;
     if(combined_hrd) { pair.hrd=aggregate; pair.combined_hrd=1; }
-    if( !stats_only && (mvc_headers( &base, output, 0, opt->prediction_mask ) ||
-        mvc_headers( &dependent, dependent_output, 1, opt->prediction_mask )) ) goto done;
+    if( !stats_only && base.param.rc.i_vbv_max_bitrate > 0 && base.param.rc.i_vbv_buffer_size > 0 )
+    {
+        double fps = (double)settings.i_fps_num / settings.i_fps_den;
+        pair.view_vbv = !x264_mvc_hrd_init( &pair.view_hrd[0], base.param.rc.i_vbv_max_bitrate, base.param.rc.i_vbv_buffer_size, fps ) &&
+                        !x264_mvc_hrd_init( &pair.view_hrd[1], dependent.param.rc.i_vbv_max_bitrate, dependent.param.rc.i_vbv_buffer_size, fps );
+    }
+    if( !stats_only && (mvc_headers( &base ) || mvc_headers( &dependent )) ) goto done;
     pair.level = base.level;
 #if HAVE_THREAD
     /* Until inter-view reference publication has a proper picture lifetime
@@ -711,16 +799,20 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     if( trace && fflush( trace ) ) goto done;
     if( x264_encoder_delayed_frames( dependent.encoder ) || written != submitted ||
         (output && fflush( output )) || (dependent_output && dependent_output != output && fflush( dependent_output )) ) goto done;
-    if( shared )
+    if( !stats_only && written )
     {
-        double minimum = 0;
-        int inflight = 0;
-        if( x264_mvc_shared_vbv_status( shared, &minimum, NULL, &inflight ) || inflight )
+        const mvc_pair_state_t *s = &pair;
+        double kbps = (double)settings.i_fps_num / settings.i_fps_den / written / 1000.;
+        fprintf( stderr, "x264 MVC: %.0f kb/s total (base %.0f, dependent %.0f), largest pair %.0f kbit",
+                 (s->view_bits[0] + s->view_bits[1]) * kbps, s->view_bits[0] * kbps, s->view_bits[1] * kbps, s->peak_bits / 1000. );
+        if( s->combined_hrd )
+            fprintf( stderr, ", lowest combined buffer %.0f of %.0f kbit", s->hrd.minimum_fill_bits / 1000., s->hrd.capacity_bits / 1000. );
+        fprintf( stderr, "\n" );
+        if( s->violations )
         {
-            fprintf(stderr, "x264 MVC [error]: shared VBV has unfinished or oversized frame reservations\n");
+            fprintf( stderr, "x264 MVC [error]: %" PRId64 " buffer limit violations; the stream does not meet its limits\n", s->violations );
             goto done;
         }
-        fprintf(stderr,"x264 MVC: dynamic shared VBV completed (minimum available credit %.0f bits)\n",minimum);
     }
     fprintf( stderr, "x264 MVC: %" PRId64 " stereo pairs %s\n", written, stats_only ? "analyzed (no video written)" : "encoded" );
     result = 0;
@@ -736,7 +828,6 @@ done:
     if( allocated >= 1 ) x264_picture_clean( &src );
     if( dependent.encoder ) x264_encoder_close( dependent.encoder );
     if( base.encoder ) x264_encoder_close( base.encoder );
-    if( shared ) x264_mvc_shared_vbv_destroy( shared );
     if( dependent_output && dependent_output != stdout && dependent_output != output ) fclose( dependent_output );
     if( output && output != stdout ) fclose( output );
     if( trace ) fclose( trace );
