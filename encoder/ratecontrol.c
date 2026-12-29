@@ -715,8 +715,11 @@ void x264_ratecontrol_init_reconfigurable( x264_t *h, int b_init )
         rc->buffer_rate = vbv_max_bitrate / rc->fps;
         rc->vbv_max_rate = vbv_max_bitrate;
         rc->buffer_size = vbv_buffer_size;
-        if( h->param.mvc_shared_rc && h->param.mvc_shared_rc->vbv )
+        if( h->param.mvc_shared_rc && h->param.mvc_shared_rc->s.vbv )
+        {
+            h->param.mvc_shared_rc->view[h->param.mvc_view_index] = h->param.mvc_shared_rc->s;
             mvc_shared_limits( h );
+        }
         rc->single_frame_vbv = rc->buffer_rate * 1.1 > rc->buffer_size;
         if( rc->b_abr && h->param.rc.i_rc_method == X264_RC_ABR )
             rc->cbr_decay = 1.0 - rc->buffer_rate / rc->buffer_size
@@ -740,8 +743,8 @@ void x264_ratecontrol_init_reconfigurable( x264_t *h, int b_init )
             rc->b_vbv = 1;
             rc->b_vbv_min_rate = !rc->b_2pass
                           && h->param.rc.i_rc_method == X264_RC_ABR
-                          && (h->param.mvc_shared_rc && h->param.mvc_shared_rc->vbv && h->param.mvc_shared_rc->abr ?
-                              h->param.mvc_shared_rc->rate <= h->param.mvc_shared_rc->abr_rate[0] + h->param.mvc_shared_rc->abr_rate[1] :
+                          && (h->param.mvc_shared_rc && h->param.mvc_shared_rc->s.vbv && h->param.mvc_shared_rc->s.abr ?
+                              h->param.mvc_shared_rc->s.rate <= h->param.mvc_shared_rc->s.abr_rate[0] + h->param.mvc_shared_rc->s.abr_rate[1] :
                               h->param.rc.i_vbv_max_bitrate <= h->param.rc.i_bitrate);
         }
     }
@@ -823,8 +826,8 @@ int x264_ratecontrol_new( x264_t *h )
         rc->wanted_bits_window = 1.0 * rc->bitrate / rc->fps;
         if( h->param.mvc_shared_rc )
         {
-            h->param.mvc_shared_rc->abr_cplx[h->param.mvc_view_index] = rc->cplxr_sum;
-            h->param.mvc_shared_rc->abr_wanted[h->param.mvc_view_index] = rc->wanted_bits_window;
+            h->param.mvc_shared_rc->s.abr_cplx[h->param.mvc_view_index] = rc->cplxr_sum;
+            h->param.mvc_shared_rc->s.abr_wanted[h->param.mvc_view_index] = rc->wanted_bits_window;
         }
         rc->last_non_b_pict_type = SLICE_TYPE_I;
     }
@@ -1458,6 +1461,7 @@ void x264_ratecontrol_start( x264_t *h, int i_force_qp, int overhead )
     ratecontrol_entry_t *rce = NULL;
     x264_zone_t *zone = get_zone( h, h->fenc->i_frame );
     float q;
+    x264_mvc_shared_state_t *shared = h->param.mvc_shared_rc ? x264_mvc_shared_begin( h->param.mvc_shared_rc, h->param.mvc_view_index ) : NULL;
 
     x264_emms();
 
@@ -1481,7 +1485,7 @@ void x264_ratecontrol_start( x264_t *h, int i_force_qp, int overhead )
         memset( h->fdec->f_row_qp, 0, h->mb.i_mb_height * sizeof(float) );
         memset( h->fdec->f_row_qscale, 0, h->mb.i_mb_height * sizeof(float) );
         rc->row_pred = rc->row_preds[h->sh.i_type];
-        if( h->param.mvc_shared_rc && h->param.mvc_shared_rc->vbv )
+        if( shared && shared->vbv )
         {
             /* Only I and P pictures carry a plan of the coming second. */
             if( h->sh.i_type != SLICE_TYPE_B && !rc->b_2pass )
@@ -1489,7 +1493,7 @@ void x264_ratecontrol_start( x264_t *h, int i_force_qp, int overhead )
                 double ahead = 0;
                 for( int j = 0; j < X264_LOOKAHEAD_MAX && j < rc->fps && h->fenc->i_planned_type[j] != X264_TYPE_AUTO; j++ )
                     ahead += h->fenc->i_planned_satd[j];
-                h->param.mvc_shared_rc->ahead[h->param.mvc_view_index] = ahead;
+                shared->ahead[h->param.mvc_view_index] = ahead;
             }
             mvc_shared_limits( h );
         }
@@ -1570,6 +1574,14 @@ void x264_ratecontrol_start( x264_t *h, int i_force_qp, int overhead )
 
     if( h->sh.i_type != SLICE_TYPE_B )
         rc->last_non_b_pict_type = h->sh.i_type;
+
+    if( shared && h->param.mvc_view_index )
+    {
+        /* The base view of the next picture is waiting for this. */
+        x264_mvc_shared_pic_t plan = { 1, rc->frame_size_planned + overhead, qp2qscale( rc->qpm ), rc->last_satd, shared->ahead[1],
+                                       shared->vbv ? x264_mvc_shared_available( shared, 1 ) : 0, shared->abr_cplx[1], shared->abr_wanted[1] };
+        x264_mvc_shared_publish( h->param.mvc_shared_rc, &plan );
+    }
 }
 
 static float predict_row_size( x264_t *h, int y, float qscale )
@@ -2033,13 +2045,10 @@ int x264_ratecontrol_end( x264_t *h, int bits, int *filler )
     if( h->param.mvc_shared_rc )
     {
         x264_mvc_shared_rc_t *shared = h->param.mvc_shared_rc;
-        if( rc->b_abr )
-        {
-            shared->abr_cplx[h->param.mvc_view_index] = rc->cplxr_sum;
-            shared->abr_wanted[h->param.mvc_view_index] = rc->wanted_bits_window;
-        }
-        x264_mvc_shared_settle( shared, h->param.mvc_view_index, bits + *filler * 8.,
-                                qp2qscale( h->fdec->f_qp_avg_aq ), rc->last_satd );
+        int v = h->param.mvc_view_index;
+        x264_mvc_shared_pic_t done = { 1, bits + *filler * 8., qp2qscale( h->fdec->f_qp_avg_aq ), rc->last_satd, shared->view[v].ahead[v], 0,
+                                       rc->b_abr ? rc->cplxr_sum : shared->s.abr_cplx[v], rc->b_abr ? rc->wanted_bits_window : shared->s.abr_wanted[v] };
+        shared->done[v] = done;
     }
     return 0;
 fail:
@@ -2288,8 +2297,8 @@ static void update_vbv_plan( x264_t *h, int overhead )
             rcc->buffer_fill = X264_MIN( rcc->buffer_fill, rcc->buffer_size );
         }
     }
-    if( h->param.mvc_shared_rc && h->param.mvc_shared_rc->vbv )
-        rcc->buffer_fill = X264_MIN( rcc->buffer_fill, x264_mvc_shared_available( h->param.mvc_shared_rc, h->param.mvc_view_index ) );
+    if( h->param.mvc_shared_rc && h->param.mvc_shared_rc->s.vbv )
+        rcc->buffer_fill = X264_MIN( rcc->buffer_fill, x264_mvc_shared_available( &h->param.mvc_shared_rc->view[h->param.mvc_view_index], h->param.mvc_view_index ) );
     rcc->buffer_fill = X264_MIN( rcc->buffer_fill, rcc->buffer_size );
     rcc->buffer_fill -= overhead;
 }
@@ -2300,7 +2309,7 @@ static void update_vbv_plan( x264_t *h, int overhead )
 static void mvc_shared_limits( x264_t *h )
 {
     x264_ratecontrol_t *rc = h->rc;
-    const x264_mvc_shared_rc_t *s = h->param.mvc_shared_rc;
+    const x264_mvc_shared_state_t *s = &h->param.mvc_shared_rc->view[h->param.mvc_view_index];
     double part = x264_mvc_shared_weight( s, h->param.mvc_view_index );
     rc->vbv_max_rate = X264_MIN( (double)h->sps->vui.hrd.i_bit_rate_unscaled, s->rate * part );
     rc->buffer_size = X264_MIN( (double)h->sps->vui.hrd.i_cpb_size_unscaled, s->size * part );
@@ -2653,7 +2662,7 @@ static float rate_estimate_qscale( x264_t *h )
             else
             {
                 /* MVC: one average for both views, hence one rate factor and equal quality. */
-                x264_mvc_shared_rc_t *shared = h->param.mvc_shared_rc && h->param.mvc_shared_rc->abr ? h->param.mvc_shared_rc : NULL;
+                const x264_mvc_shared_state_t *shared = h->param.mvc_shared_rc && h->param.mvc_shared_rc->s.abr ? &h->param.mvc_shared_rc->view[h->param.mvc_view_index] : NULL;
                 int other = !h->param.mvc_view_index;
                 double rate_factor = shared ? (rcc->wanted_bits_window + shared->abr_wanted[other]) / (rcc->cplxr_sum + shared->abr_cplx[other])
                                             : rcc->wanted_bits_window / rcc->cplxr_sum;

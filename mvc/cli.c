@@ -140,26 +140,21 @@ static int mvc_headers( mvc_view_t *view )
     view->level = level;
     return 0;
 }
-/* MVC picture-pipeline threading: x264 owns intra-view frame threading.
- * The dependent worker consumes immutable, bounded snapshots of base picture
- * reconstruction and base NALs; the producing encoder never exposes a frame
- * or NAL buffer to a concurrent consumer after re-entering x264_encoder_encode.
- * This also leaves each encoder's ratecontrol/statistics state thread-confined,
- * which is essential for a future independent-stats two-pass implementation. */
+/* A coded base picture, copied: its reconstruction, for the dependent view, and
+ * its stream. The encoder reuses its own buffers for the next picture. */
 typedef struct mvc_job_t
 {
-    x264_picture_t right, reference;
+    x264_picture_t reference;
     x264_picture_t base_meta;
     x264_nal_t *nals;
     uint8_t *nal_data;
-    int nal_count, base_size, have_right, have_reference;
+    int nal_count, base_size, have_reference;
     struct mvc_job_t *next;
 } mvc_job_t;
 
 static void mvc_job_destroy( mvc_job_t *job )
 {
     if( !job ) return;
-    if( job->have_right ) x264_picture_clean( &job->right );
     if( job->have_reference ) x264_picture_clean( &job->reference );
     free( job->nals );
     free( job->nal_data );
@@ -184,7 +179,7 @@ static void mvc_picture_planes_copy( x264_picture_t *dst, const x264_picture_t *
 
 static mvc_job_t *mvc_job_create( const mvc_view_t *base, int base_size,
                                   x264_nal_t *base_nals, int base_count,
-                                  const x264_picture_t *recon, const x264_picture_t *right, int stats_only )
+                                  const x264_picture_t *recon, int stats_only )
 {
     int width = base->param.i_width, height = base->param.i_height;
     mvc_job_t *job = calloc( 1, sizeof(*job) );
@@ -194,19 +189,6 @@ static mvc_job_t *mvc_job_create( const mvc_view_t *base, int base_size,
     job->base_meta.i_dts = recon->i_dts;
     job->base_meta.i_type = recon->i_type;
     job->base_meta.b_keyframe = recon->b_keyframe;
-    if( right )
-    {
-        if( x264_picture_alloc( &job->right, X264_CSP_I420, width, height ) ) goto fail;
-        job->have_right = 1;
-        mvc_picture_planes_copy( &job->right, right, width, height );
-        job->right.i_pts = right->i_pts;
-        /* The dependent view must start exactly the same closed GOPs as the
-         * independently decodable base. Without this, first-pass dependent
-         * stats mark frame 0 and each keyint boundary as P, and pass 2
-         * rewrites those pictures as IDR (visible corruption near the start).
-         * Non-keyframes remain AUTO; the fixed-GOP scheduler synchronizes B-pictures. */
-        job->right.i_type = recon->b_keyframe ? X264_TYPE_IDR : X264_TYPE_AUTO;
-    }
     if( base_size && base->param.b_full_recon )
     {
         if( recon->img.i_plane < 2 || recon->img.i_plane > 3 ||
@@ -360,128 +342,117 @@ static int mvc_pair_feed( mvc_pair_state_t *s, x264_picture_t *input )
     return 0;
 }
 
-static int mvc_pair_drain( mvc_pair_state_t *s )
-{
-    while( x264_encoder_delayed_frames( s->dependent->encoder ) )
-        if( mvc_pair_feed( s, NULL ) ) return -1;
-    return s->pending_head ? -1 : 0;
-}
-
-#if HAVE_THREAD
-/* Bounded FIFO: no unbounded picture allocations or movie-sized buffering. */
+/* Dependent picture n is coded while the base view codes picture n+1. One step
+ * codes one picture of each; what they hand over (reconstruction, stream, bits
+ * spent) changes hands only between steps. Without the thread the same steps run
+ * one after the other. (Slices of one picture watch each other's size when a
+ * peak is set, as in stock x264; near the limit two runs can differ by that.) */
 typedef struct
 {
-    mvc_job_t **queue;
-    int capacity, count, head, tail, finished, error;
-    mvc_view_t *dependent;
-    FILE *out, *depout;
-    unsigned mask;
-    int stats_only;
-    mvc_pair_state_t pair;
+    mvc_pair_state_t *pair;
+    x264_mvc_shared_rc_t *shared;
+    x264_picture_t *input;
+    int threaded, busy, quit, result;
+#if HAVE_THREAD
     x264_pthread_t thread;
     x264_pthread_mutex_t mutex;
-    x264_pthread_cond_t have_job, have_room;
-} mvc_pipeline_t;
+    x264_pthread_cond_t cond;
+#endif
+} mvc_step_t;
 
-static void *mvc_worker( void *opaque )
+static void mvc_step_dependent( mvc_step_t *s )
 {
-    mvc_pipeline_t *pipe = opaque;
+    int result = mvc_pair_feed( s->pair, s->input );
+    /* Without a picture there is no plan, and the base view must not wait for one. */
+    if( s->shared ) x264_mvc_shared_publish( s->shared, NULL );
+    s->result = result;
+}
+#if HAVE_THREAD
+static void *mvc_step_worker( void *opaque )
+{
+    mvc_step_t *s = opaque;
+    x264_pthread_mutex_lock( &s->mutex );
     for( ;; )
     {
-        x264_pthread_mutex_lock( &pipe->mutex );
-        while( !pipe->count && !pipe->finished )
-            x264_pthread_cond_wait( &pipe->have_job, &pipe->mutex );
-        if( !pipe->count && pipe->finished )
-        {
-            x264_pthread_mutex_unlock( &pipe->mutex );
-            break;
-        }
-        mvc_job_t *job = pipe->queue[pipe->head];
-        pipe->queue[pipe->head] = NULL;
-        pipe->head = (pipe->head + 1) % pipe->capacity;
-        pipe->count--;
-        x264_pthread_cond_broadcast( &pipe->have_room );
-        x264_pthread_mutex_unlock( &pipe->mutex );
-        int failed = mvc_pair_queue_base( &pipe->pair, job );
-        if( failed )
-        {
-            x264_pthread_mutex_lock( &pipe->mutex );
-            pipe->error = pipe->finished = 1;
-            x264_pthread_cond_broadcast( &pipe->have_room );
-            x264_pthread_mutex_unlock( &pipe->mutex );
-            break;
-        }
+        while( !s->busy && !s->quit ) x264_pthread_cond_wait( &s->cond, &s->mutex );
+        if( !s->busy ) break;
+        x264_pthread_mutex_unlock( &s->mutex );
+        mvc_step_dependent( s );
+        x264_pthread_mutex_lock( &s->mutex );
+        s->busy = 0;
+        x264_pthread_cond_broadcast( &s->cond );
     }
-    if( !pipe->error && mvc_pair_drain( &pipe->pair ) )
-    {
-        x264_pthread_mutex_lock( &pipe->mutex );
-        pipe->error = 1;
-        x264_pthread_mutex_unlock( &pipe->mutex );
-    }
+    x264_pthread_mutex_unlock( &s->mutex );
     return NULL;
 }
-static int mvc_pipeline_submit( mvc_pipeline_t *pipe, mvc_job_t *job )
+#endif
+static void mvc_step_open( mvc_step_t *s, int threaded )
 {
-    x264_pthread_mutex_lock( &pipe->mutex );
-    while( pipe->count == pipe->capacity && !pipe->error )
-        x264_pthread_cond_wait( &pipe->have_room, &pipe->mutex );
-    if( pipe->error )
+#if HAVE_THREAD
+    if( !threaded || x264_pthread_mutex_init( &s->mutex, NULL ) ) return;
+    if( !x264_pthread_cond_init( &s->cond, NULL ) )
     {
-        x264_pthread_mutex_unlock( &pipe->mutex );
+        if( !x264_pthread_create( &s->thread, NULL, mvc_step_worker, s ) ) { s->threaded = 1; return; }
+        x264_pthread_cond_destroy( &s->cond );
+    }
+    x264_pthread_mutex_destroy( &s->mutex );
+#endif
+}
+static void mvc_step_close( mvc_step_t *s )
+{
+#if HAVE_THREAD
+    if( !s->threaded ) return;
+    x264_pthread_mutex_lock( &s->mutex );
+    s->quit = 1;
+    x264_pthread_cond_broadcast( &s->cond );
+    x264_pthread_mutex_unlock( &s->mutex );
+    x264_pthread_join( s->thread, NULL );
+    x264_pthread_cond_destroy( &s->cond );
+    x264_pthread_mutex_destroy( &s->mutex );
+    s->threaded = 0;
+#endif
+}
+/* Code the next base picture (from base_input) and the dependent picture before it (from dep_input). */
+static int mvc_step( mvc_step_t *s, mvc_view_t *base, x264_picture_t *base_input, x264_picture_t *dep_input, int first )
+{
+    x264_nal_t *nals = NULL;
+    int count = 0, failed = 0;
+    x264_picture_t out = {0};
+    s->input = dep_input;
+    s->result = 0;
+    if( first )
+    {
+        if( s->shared ) x264_mvc_shared_publish( s->shared, NULL );
+    }
+    else if( s->threaded )
+    {
+#if HAVE_THREAD
+        x264_pthread_mutex_lock( &s->mutex );
+        s->busy = 1;
+        x264_pthread_cond_broadcast( &s->cond );
+        x264_pthread_mutex_unlock( &s->mutex );
+#endif
+    }
+    else mvc_step_dependent( s );
+    int size = x264_encoder_encode( base->encoder, &nals, &count, base_input, &out );
+    mvc_job_t *job = size > 0 ? mvc_job_create( base, size, nals, count, &out, s->pair->stats_only ) : NULL;
+    failed = size < 0 || (size > 0 && !job);
+#if HAVE_THREAD
+    if( s->threaded )
+    {
+        x264_pthread_mutex_lock( &s->mutex );
+        while( s->busy ) x264_pthread_cond_wait( &s->cond, &s->mutex );
+        x264_pthread_mutex_unlock( &s->mutex );
+    }
+#endif
+    if( s->shared ) x264_mvc_shared_commit( s->shared );
+    if( failed || s->result )
+    {
+        mvc_job_destroy( job );
         return -1;
     }
-    pipe->queue[pipe->tail] = job;
-    pipe->tail = (pipe->tail + 1) % pipe->capacity;
-    pipe->count++;
-    x264_pthread_cond_broadcast( &pipe->have_job );
-    x264_pthread_mutex_unlock( &pipe->mutex );
-    return 0;
+    return mvc_pair_queue_base( s->pair, job );
 }
-static int mvc_pipeline_start( mvc_pipeline_t *pipe, mvc_view_t *dependent,
-                               FILE *out, FILE *depout, unsigned mask, int depth, int stats_only, const x264_mvc_hrd_t *hrd )
-{
-    memset( pipe, 0, sizeof(*pipe) );
-    pipe->capacity = depth;
-    pipe->pair.dependent = dependent;
-    pipe->pair.out = out;
-    pipe->pair.depout = depout;
-    pipe->pair.mask = mask;
-    pipe->pair.stats_only = stats_only;
-    if( hrd ) { pipe->pair.hrd = *hrd; pipe->pair.combined_hrd=1; }
-    pipe->queue = calloc( depth, sizeof(*pipe->queue) );
-    if( !pipe->queue ) return -1;
-    if( x264_pthread_mutex_init( &pipe->mutex, NULL ) ) { free( pipe->queue ); pipe->queue = NULL; return -1; }
-    if( x264_pthread_cond_init( &pipe->have_job, NULL ) ) goto fail_mutex;
-    if( x264_pthread_cond_init( &pipe->have_room, NULL ) ) goto fail_job;
-    if( x264_pthread_create( &pipe->thread, NULL, mvc_worker, pipe ) ) goto fail_room;
-    return 0;
-fail_room:
-    x264_pthread_cond_destroy( &pipe->have_room );
-fail_job:
-    x264_pthread_cond_destroy( &pipe->have_job );
-fail_mutex:
-    x264_pthread_mutex_destroy( &pipe->mutex );
-    free( pipe->queue ); pipe->queue = NULL;
-    return -1;
-}
-static int mvc_pipeline_finish( mvc_pipeline_t *pipe )
-{
-    x264_pthread_mutex_lock( &pipe->mutex );
-    pipe->finished = 1;
-    x264_pthread_cond_broadcast( &pipe->have_job );
-    x264_pthread_cond_broadcast( &pipe->have_room );
-    x264_pthread_mutex_unlock( &pipe->mutex );
-    x264_pthread_join( pipe->thread, NULL );
-    int failure = pipe->error;
-    mvc_pair_destroy( &pipe->pair );
-    for( int i = 0; i < pipe->capacity; i++ ) mvc_job_destroy( pipe->queue[i] );
-    free( pipe->queue ); pipe->queue = NULL;
-    x264_pthread_cond_destroy( &pipe->have_room );
-    x264_pthread_cond_destroy( &pipe->have_job );
-    x264_pthread_mutex_destroy( &pipe->mutex );
-    return failure ? -1 : 0;
-}
-#endif
 
 /* Divide a combined limit in fixed parts. Unset views get percent (base) or what is left. */
 static int mvc_split( int *base, int *dep, int total, int percent )
@@ -516,9 +487,12 @@ static void mvc_bluray_preset( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, i
         p->i_keyint_max = fps < 1 ? 1 : (int)(fps + .5);
     /* The total always applies; limits given for one view are extra ceilings. */
     if( !o->combined_vbv_maxrate )
-        o->combined_vbv_maxrate = 40000;
+        o->combined_vbv_maxrate = o->bluray3d == 2 ? 60000 : 40000;
     if( !o->combined_vbv_bufsize )
         o->combined_vbv_bufsize = 20000;
+    /* Annex A.4: no deblocking when both views together may exceed 48000 kb/s. */
+    if( p->b_deblocking_filter == MVC_DEBLOCK_AUTO )
+        p->b_deblocking_filter = o->combined_vbv_maxrate <= 48000;
     /* x264's own Blu-ray switch would silently cut these back. */
     if( p->b_bluray_compat && (p->i_bframe > 3 || p->i_frame_reference > 6 || p->i_dpb_size > 6 ||
         p->analyse.i_weighted_pred > X264_WEIGHTP_SIMPLE) )
@@ -558,13 +532,11 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     x264_mvc_cli_opts_t view_opt;
     int combined_hrd = 0;
     x264_mvc_shared_rc_t shared = {0};
-#if HAVE_THREAD
-    mvc_pipeline_t pipeline = {0};
-    int pipeline_started = 0;
-#endif
+    mvc_step_t step = {0};
+    int shared_ready = 0;
     FILE *output = NULL, *dependent_output = NULL, *trace = NULL;
     mvc_view_t base = {0}, dependent = {0};
-    x264_picture_t src = {0}, src_right = {0}, left = {0}, right = {0};
+    x264_picture_t src = {0}, src_right = {0}, left = {0}, right[2] = {{0}};
     x264_param_t settings;
     mvc_pair_state_t pair = {0};
     if( !param || !opt || !reader || !opt->enabled ) goto done;
@@ -666,11 +638,11 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
             if( *dep_rate <= 0 ) *dep_rate = MVC_MIN( opt->combined_vbv_maxrate, opt->bluray3d ? 40000 : INT_MAX );
             if( *buf <= 0 ) *buf = MVC_MIN( opt->combined_vbv_bufsize, opt->bluray3d ? 30000 : INT_MAX );
             if( *dep_buf <= 0 ) *dep_buf = MVC_MIN( opt->combined_vbv_bufsize, opt->bluray3d ? 30000 : INT_MAX );
-            shared.vbv = 1;
-            shared.rate = opt->combined_vbv_maxrate * 1000.;
-            shared.size = opt->combined_vbv_bufsize * 1000.;
-            shared.fill = .9 * shared.size;
-            shared.refill = shared.rate * settings.i_fps_den / settings.i_fps_num;
+            shared.s.vbv = 1;
+            shared.s.rate = opt->combined_vbv_maxrate * 1000.;
+            shared.s.size = opt->combined_vbv_bufsize * 1000.;
+            shared.s.fill = .9 * shared.s.size;
+            shared.s.refill = shared.s.rate * settings.i_fps_den / settings.i_fps_num;
             fprintf( stderr, "x264 MVC: peak %d kb/s, buffer %d kbit for both views together, split by content\n",
                      opt->combined_vbv_maxrate, opt->combined_vbv_bufsize );
         }
@@ -680,14 +652,14 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
             fprintf( stderr, "x264 MVC [warning]: average bitrate %d kb/s is above the peak %d kb/s\n",
                      base_avg + dep_avg, opt->combined_vbv_maxrate );
     }
-    shared.base_share = .6;
+    shared.s.base_share = .6;
     if( target_base > 0 && target_dep > 0 )
-        shared.base_share = (double)target_base / ((double)target_base + target_dep);
+        shared.s.base_share = (double)target_base / ((double)target_base + target_dep);
     if( opt->combined_bitrate && !opt->base_percent && !param->rc.b_stat_read )
     {
-        shared.abr = 1;
-        shared.abr_rate[0] = settings.rc.i_bitrate * 1000.;
-        shared.abr_rate[1] = view_opt.dependent_bitrate * 1000.;
+        shared.s.abr = 1;
+        shared.s.abr_rate[0] = settings.rc.i_bitrate * 1000.;
+        shared.s.abr_rate[1] = view_opt.dependent_bitrate * 1000.;
     }
     if( opt->rc_trace_filename && !stats_only )
     {
@@ -723,18 +695,23 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     int dep_threads = thread_budget > 1 ? thread_budget / 2 : 1;
     fprintf( stderr, "x264 MVC: total frame/slice workers %d (base %d, dependent %d)\n",
              thread_budget, base_threads, dep_threads );
+    if( x264_pthread_mutex_init( &shared.mutex, NULL ) ) goto done;
+    if( x264_pthread_cond_init( &shared.cond, NULL ) ) { x264_pthread_mutex_destroy( &shared.mutex ); goto done; }
+    shared_ready = 1;
     if( mvc_open( &base, &settings, opt->prediction_mask, 0, &view_opt, w, h, base_threads, base_stats, target_base, &plan,
-                  shared.vbv || shared.abr ? &shared : NULL ) ||
+                  shared.s.vbv || shared.s.abr ? &shared : NULL ) ||
         mvc_open( &dependent, &settings, opt->prediction_mask, 1, &view_opt, w, h, dep_threads, dep_stats, target_dep, &plan,
-                  shared.vbv || shared.abr ? &shared : NULL ) ) goto done;
+                  shared.s.vbv || shared.s.abr ? &shared : NULL ) ) goto done;
     if( x264_picture_alloc( &src, X264_CSP_I420, srcw, srch ) ) goto done;
     allocated = 1;
     if( x264_picture_alloc( &src_right, X264_CSP_I420, srcw, srch ) ) goto done;
     allocated = 2;
     if( x264_picture_alloc( &left, X264_CSP_I420, w, h ) ) goto done;
     allocated = 3;
-    if( x264_picture_alloc( &right, X264_CSP_I420, w, h ) ) goto done;
+    if( x264_picture_alloc( &right[0], X264_CSP_I420, w, h ) ) goto done;
     allocated = 4;
+    if( x264_picture_alloc( &right[1], X264_CSP_I420, w, h ) ) goto done;
+    allocated = 5;
     pair.dependent = &dependent;
     pair.out = output;
     pair.depout = dependent_output;
@@ -757,22 +734,12 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     }
     if( !stats_only && (mvc_headers( &base ) || mvc_headers( &dependent )) ) goto done;
     pair.level = base.level;
-#if HAVE_THREAD
-    /* Until inter-view reference publication has a proper picture lifetime
-     * barrier, never run base and dependent encoders simultaneously. Slice
-     * threads still parallelize work *within* each view. */
-    if( 0 && !opt->serial_mode && thread_budget > 1 )
-    {
-        if( mvc_pipeline_start( &pipeline, &dependent, output, dependent_output,
-                                opt->prediction_mask, opt->pipeline_depth ? opt->pipeline_depth : 3, stats_only,
-                                combined_hrd ? &aggregate : NULL ) ) goto done;
-        pipeline_started = 1;
-    }
-#endif
-    fprintf(stderr,"x264 MVC: synchronized display-order B-GOP pipeline (no speculative eye overlap; slice workers enabled)\n");
-    /* Buffered raw right frames preserve display order while base output
-     * is emitted in decode order.  Never allow the dependent encoder to
-     * race ahead of its reconstructed base-view references. */
+    step.pair = &pair;
+    step.shared = shared.s.vbv || shared.s.abr ? &shared : NULL;
+    mvc_step_open( &step, !opt->serial_mode && thread_budget > 1 );
+    fprintf( stderr, "x264 MVC: views coded %s\n", step.threaded ? "at the same time, the dependent view one picture behind" : "in turn" );
+    /* Both views receive their pictures in display order; coded pictures come
+     * out in the same decode order, the dependent view one step later. */
     while( !settings.i_frame_total || submitted < settings.i_frame_total )
     {
         int a = reader( opaque, &src, opt->layout == 2 ? 2 * submitted : submitted, 0 );
@@ -784,66 +751,45 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
                             opt->layout == 3 );
             if( b ) goto done;
         }
+        x264_picture_t *eye = &right[submitted & 1];
         if( opt->layout == 0 )
         {
             mvc_copy_region( &left, &src, 0, 0, w, h );
-            mvc_copy_region( &right, &src, w, 0, w, h );
+            mvc_copy_region( eye, &src, w, 0, w, h );
         }
         else if( opt->layout == 1 )
         {
             mvc_copy_region( &left, &src, 0, 0, w, h );
-            mvc_copy_region( &right, &src, 0, h, w, h );
+            mvc_copy_region( eye, &src, 0, h, w, h );
         }
         else
         {
             mvc_copy_region( &left, &src, 0, 0, w, h );
-            mvc_copy_region( &right, &src_right, 0, 0, w, h );
+            mvc_copy_region( eye, &src_right, 0, 0, w, h );
         }
-        left.i_pts = right.i_pts = submitted;
-        x264_nal_t *nals = NULL;
-        int count = 0;
-        x264_picture_t out_base = {0};
-        int size = x264_encoder_encode( base.encoder, &nals, &count, &left, &out_base );
-        if( size < 0 ) goto done;
-        if( size )
-        {
-            mvc_job_t *job = mvc_job_create( &base, size, nals, count, &out_base, NULL, stats_only );
-            if( !job || mvc_pair_queue_base( &pair, job ) ) goto done;
-        }
-        /* Right eye receives its source frame in DISPLAY order, as does the
-         * base encoder. Feeding it in base decode order corrupts B-GOPs. */
-        if( mvc_pair_feed( &pair, &right ) ) goto done;
+        left.i_pts = eye->i_pts = submitted;
+        if( mvc_step( &step, &base, &left, &right[!(submitted & 1)], !submitted ) ) goto done;
         submitted++;
     }
-    while( x264_encoder_delayed_frames( base.encoder ) )
+    if( submitted )
     {
-        x264_nal_t *nals = NULL;
-        int count = 0;
-        x264_picture_t out_base = {0};
-        int size = x264_encoder_encode( base.encoder, &nals, &count, NULL, &out_base );
-        if( size < 0 ) goto done;
-        if( size )
+        x264_picture_t *last = &right[!(submitted & 1)];
+        while( x264_encoder_delayed_frames( base.encoder ) )
         {
-            mvc_job_t *job = mvc_job_create( &base, size, nals, count, &out_base, NULL, stats_only );
-            if( !job || mvc_pair_queue_base( &pair, job ) ) goto done;
-            /* Keep the two views in step: they share one buffer. */
-            if( mvc_pair_feed( &pair, NULL ) ) goto done;
+            if( mvc_step( &step, &base, NULL, last, 0 ) ) goto done;
+            last = NULL;
         }
+        do
+        {
+            step.input = last;
+            mvc_step_dependent( &step );
+            if( step.shared ) x264_mvc_shared_commit( step.shared );
+            if( step.result ) goto done;
+            last = NULL;
+        } while( x264_encoder_delayed_frames( dependent.encoder ) );
     }
-#if HAVE_THREAD
-    if( pipeline_started )
-    {
-        int pipeline_result = mvc_pipeline_finish( &pipeline );
-        pipeline_started = 0;
-        if( pipeline_result ) goto done;
-        written = pipeline.pair.written;
-    }
-    else
-#endif
-    {
-        if( mvc_pair_drain( &pair ) ) goto done;
-        written = pair.written;
-    }
+    if( pair.pending_head ) goto done;
+    written = pair.written;
     if( trace && fflush( trace ) ) goto done;
     if( !stats_only && x264_mvc_bluray_finish( dependent_output, &pair.bluray ) ) goto done;
     if( x264_encoder_delayed_frames( dependent.encoder ) || written != submitted ||
@@ -867,12 +813,12 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     fprintf( stderr, "x264 MVC: %" PRId64 " stereo pairs %s\n", written, stats_only ? "analyzed (no video written)" : "encoded" );
     result = 0;
 done:
-#if HAVE_THREAD
-    if( pipeline_started ) mvc_pipeline_finish( &pipeline );
-#endif
+    mvc_step_close( &step );
+    if( shared_ready ) { x264_pthread_cond_destroy( &shared.cond ); x264_pthread_mutex_destroy( &shared.mutex ); }
     mvc_pair_destroy( &pair );
     if( result ) fprintf( stderr, "x264 [error]: MVC encode failed; verify input layouts and constraints\n" );
-    if( allocated >= 4 ) x264_picture_clean( &right );
+    if( allocated >= 5 ) x264_picture_clean( &right[1] );
+    if( allocated >= 4 ) x264_picture_clean( &right[0] );
     if( allocated >= 3 ) x264_picture_clean( &left );
     if( allocated >= 2 ) x264_picture_clean( &src_right );
     if( allocated >= 1 ) x264_picture_clean( &src );

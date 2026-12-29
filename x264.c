@@ -987,8 +987,11 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "\n" );
     H0( "MVC stereo (opt-in; 2D options above remain unchanged):\n" );
     H0( "      --mvc                      Enable two-view MVC Annex-B encoding\n" );
-    H0( "      --mvc-bluray3d             Preset for Blu-ray 3D discs: MVC with peak 40000 kb/s, level 4.1, 6 slices,\n"
-        "                                 one keyframe per second. Any option given explicitly overrides it.\n" );
+    H0( "      --mvc-bluray3d             Preset for Blu-ray 3D discs read at 48 Mb/s: level 4.1, 6 slices per view,\n"
+        "                                 one keyframe per second, video peak of both views 40000 kb/s\n" );
+    H0( "      --mvc-bluray3d-max         The same with the most the format allows: video peak 60000 kb/s, for 64 Mb/s\n"
+        "                                 with sound; deblocking is off while the peak is above 48000, as required.\n"
+        "                                 Any option given explicitly overrides either preset.\n" );
     H0( "      --mvc-layout <sbs|tb|frames|separate>   Stereo input arrangement (default sbs)\n" );
     H0( "      --mvc-right <path>         Second eye for --mvc-layout separate\n" );
     H0( "      --mvc-dependent <path>     Write dependent MVC NALs separately\n" );
@@ -1008,8 +1011,7 @@ static void help( x264_param_t *defaults, int longhelp )
         "                                          auto: each view gets what its content needs\n"
         "                                          even or a number: fixed percentage for the base view\n" );
     H0( "      MVC --pass 1/2 uses --stats.base and --stats.dependent; pass 1 emits no video\n" );
-    H0( "      --mvc-serial               Disable cross-view pipeline (diagnostics)\n" );
-    H0( "      --mvc-pipeline-depth <1-8>  Bounded pipeline queue (default 3)\n" );
+    H0( "      --mvc-serial               Code the views in turn, not at the same time (diagnostics)\n" );
     H0( "      MVC supports raw Annex-B output and progressive 8-bit 4:2:0.\n\n" );
 }
 
@@ -1049,6 +1051,7 @@ typedef enum
     OPT_RANGE,
     OPT_MVC,
     OPT_MVC_BLURAY3D,
+    OPT_MVC_BLURAY3D_MAX,
     OPT_MVC_LAYOUT,
     OPT_MVC_RIGHT,
     OPT_MVC_DEPENDENT,
@@ -1069,8 +1072,7 @@ typedef enum
     OPT_MVC_SPLIT,
     OPT_MVC_COMBINED_VBV_MAXRATE,
     OPT_MVC_COMBINED_VBV_BUFSIZE,
-    OPT_MVC_SERIAL,
-    OPT_MVC_PIPELINE_DEPTH
+    OPT_MVC_SERIAL
 } OptionsOPT;
 
 static char short_options[] = "8A:B:b:f:hI:i:m:o:p:q:r:t:Vvw";
@@ -1078,6 +1080,7 @@ static struct option long_options[] =
 {
     { "mvc",                  no_argument,       NULL, OPT_MVC },
     { "mvc-bluray3d",         no_argument,       NULL, OPT_MVC_BLURAY3D },
+    { "mvc-bluray3d-max",     no_argument,       NULL, OPT_MVC_BLURAY3D_MAX },
     { "mvc-layout",           required_argument, NULL, OPT_MVC_LAYOUT },
     { "mvc-right",            required_argument, NULL, OPT_MVC_RIGHT },
     { "mvc-dependent",        required_argument, NULL, OPT_MVC_DEPENDENT },
@@ -1099,7 +1102,6 @@ static struct option long_options[] =
     { "mvc-combined-vbv-maxrate", required_argument, NULL, OPT_MVC_COMBINED_VBV_MAXRATE },
     { "mvc-combined-vbv-bufsize", required_argument, NULL, OPT_MVC_COMBINED_VBV_BUFSIZE },
     { "mvc-serial",           no_argument,       NULL, OPT_MVC_SERIAL },
-    { "mvc-pipeline-depth",   required_argument, NULL, OPT_MVC_PIPELINE_DEPTH },
     { "help",                 no_argument,       NULL, 'h' },
     { "longhelp",             no_argument,       NULL, OPT_LONGHELP },
     { "fullhelp",             no_argument,       NULL, OPT_FULLHELP },
@@ -1505,6 +1507,8 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
             preset = optarg;
         if( c == OPT_MVC_BLURAY3D )
             opt->mvc.bluray3d = 1;
+        if( c == OPT_MVC_BLURAY3D_MAX )
+            opt->mvc.bluray3d = 2;
         if( c == OPT_TUNE )
             tune = optarg;
         else if( c == '?' )
@@ -1530,6 +1534,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
         param->i_frame_reference = 3;
         param->vui.i_sar_width = param->vui.i_sar_height = 1;
         param->analyse.i_weighted_pred = X264_MIN( param->analyse.i_weighted_pred, X264_WEIGHTP_SIMPLE );
+        if( param->b_deblocking_filter ) param->b_deblocking_filter = MVC_DEBLOCK_AUTO;
         param->i_keyint_max = -1; /* one second, once the frame rate is known */
         b_user_ref = 1;
     }
@@ -1581,6 +1586,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 break;
             case OPT_MVC:
             case OPT_MVC_BLURAY3D:
+            case OPT_MVC_BLURAY3D_MAX:
                 opt->mvc.enabled = 1;
                 break;
             case OPT_MVC_LAYOUT:
@@ -1647,16 +1653,6 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 }
                 break;
             case OPT_MVC_SERIAL: b_mvc_option = 1; opt->mvc.serial_mode = 1; break;
-            case OPT_MVC_PIPELINE_DEPTH:
-            {
-                char *end;
-                long value = strtol( optarg, &end, 10 );
-                FAIL_IF_ERROR( !*optarg || *end || value < 1 || value > 8,
-                               "MVC pipeline depth must be between 1 and 8\n" );
-                b_mvc_option = 1;
-                opt->mvc.pipeline_depth = value;
-                break;
-            }
             case 'o':
                 output_filename = optarg;
                 break;
