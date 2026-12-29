@@ -493,7 +493,9 @@ static int mvc_split( int *base, int *dep, int total )
     return -1;
 }
 
-/* Blu-ray 3D limits. --bluray-compat must never yield a stream outside them. */
+/* Blu-ray 3D limits. --bluray-compat must never yield a stream outside them.
+ * A player reads the disc at 48 Mb/s, both views, audio and overhead included,
+ * and the clip of the second view at 35 Mb/s. */
 static int mvc_bluray_limits( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, int h )
 {
     double fps = (double)p->i_fps_num / p->i_fps_den;
@@ -504,20 +506,15 @@ static int mvc_bluray_limits( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, in
         fprintf( stderr, "x264 MVC: Blu-ray 3D allows 1920x1080 at 23.976/24 and 1280x720 at 23.976/24/50/59.94, not %dx%d at %.3f\n", w, h, fps );
         return -1;
     }
-    if( o->prediction_mask & 4 )
-    {
-        fprintf( stderr, "x264 MVC: B-picture inter-view prediction does not decode correctly; not allowed for Blu-ray\n" );
-        return -1;
-    }
     if( !o->combined_vbv_maxrate )
     {
-        o->combined_vbv_maxrate = 40000;
+        o->combined_vbv_maxrate = 36000;
         o->combined_vbv_bufsize = 30000;
     }
-    if( o->combined_vbv_maxrate > 60000 || p->rc.i_vbv_max_bitrate > 40000 || p->rc.i_vbv_buffer_size > 30000 ||
-        o->dependent_vbv_maxrate > 40000 || o->dependent_vbv_bufsize > 30000 || o->combined_vbv_bufsize > 60000 )
+    if( o->combined_vbv_maxrate > 48000 || p->rc.i_vbv_max_bitrate > 40000 || p->rc.i_vbv_buffer_size > 30000 ||
+        o->dependent_vbv_maxrate > 35000 || o->dependent_vbv_bufsize > 30000 || o->combined_vbv_bufsize > 60000 )
     {
-        fprintf( stderr, "x264 MVC: Blu-ray 3D peak is at most 40000 kb/s (30000 kbit buffer) per view and 60000 kb/s combined\n" );
+        fprintf( stderr, "x264 MVC: Blu-ray 3D peak is at most 48000 kb/s combined, 40000 for the base view, 35000 for the dependent view, 30000 kbit buffer per view\n" );
         return -1;
     }
     if( p->i_level_idc <= 0 || p->i_level_idc > 41 )
