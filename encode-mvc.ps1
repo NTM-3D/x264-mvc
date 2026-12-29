@@ -16,6 +16,15 @@
   Override the file name detection: fsbs, hsbs, ftab, htab (also sbs, tb, htb, ftb, frames).
 .PARAMETER Output
   iso (default, needs tsMuxeR) or mvc (raw Annex B MVC stream).
+.PARAMETER Name
+  Output file name without extension (default: the input name).
+.PARAMETER MaxBitrate
+  Video peak of both eyes in kb/s. By default a value that is safe for real discs; any value you give is used as is.
+.PARAMETER NoLimits
+  For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
+  (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
+.PARAMETER X264Args
+  Extra x264 options, added last so that they override everything the script sets.
 #>
 param(
     [Parameter(Position = 0)]
@@ -24,7 +33,8 @@ param(
     [string]$Format = '',
     [ValidateSet('iso', 'mvc')][string]$Output = 'iso',
     [string]$OutDir = '',
-    [ValidateSet(720, 1080)][int]$EyeHeight = 1080,
+    [string]$Name = '',
+    [ValidateRange(64, 4320)][int]$EyeHeight = 1080,
     [string]$Fps = 'auto',
     [double]$Crf = 18,
     [int]$MaxBitrate = 36000,
@@ -34,6 +44,8 @@ param(
     [string]$X264 = '',
     [string]$FfmpegDir = '',
     [string]$TsMuxer = '',
+    [string]$X264Args = '',
+    [switch]$NoLimits,
     [switch]$TwoPass,
     [switch]$IgnoreSar,
     [switch]$KeepTemp
@@ -43,8 +55,8 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24|24000/1001|...] [-Crf n] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Preset name]'
-    Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-IgnoreSar] [-KeepTemp]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24|24000/1001|...] [-Crf n] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Preset name] [-Name file]'
+    Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB.mp4) unless -Format is given.'
     exit
 }
@@ -93,6 +105,7 @@ function Get-Even([double]$v) { [int]([math]::Max(2, 2 * [math]::Round($v / 2)))
 
 $inputFull = (Resolve-Path -LiteralPath $InputFile).Path
 $baseName = [System.IO.Path]::GetFileNameWithoutExtension($inputFull)
+$outName = if ($Name) { $Name } else { $baseName }
 
 # Format: -Format override, otherwise taken from the file name.
 $layout = $null
@@ -214,22 +227,30 @@ $fpsMap = @{
 if ($layout.Layout -eq 'frames') { $srcFps = $srcFps / 2 }
 $fpsKey = $Fps.Trim()
 if ($fpsKey -eq 'auto') {
-    if ([math]::Abs($srcFps - 24) -lt 0.05) { $fpsKey = '24' }
+    if ($NoLimits) { $fpsKey = if ($layout.Layout -ne 'frames' -and $vs.avg_frame_rate -match '^[1-9]') { $vs.avg_frame_rate -replace '/1$', '' } else { $srcFps.ToString('0.######', [Globalization.CultureInfo]::InvariantCulture) } }
+    elseif ([math]::Abs($srcFps - 24) -lt 0.05) { $fpsKey = '24' }
     elseif ($EyeHeight -eq 720 -and $srcFps -ge 55) { $fpsKey = '60000/1001' }
     elseif ($EyeHeight -eq 720 -and $srcFps -ge 45) { $fpsKey = '50' }
     else { $fpsKey = '24000/1001' }
 }
 elseif ($fpsKey -eq '23.976') { $fpsKey = '24000/1001' }
 elseif ($fpsKey -eq '59.94') { $fpsKey = '60000/1001' }
-if (-not $fpsMap.ContainsKey($fpsKey)) { throw "Unsupported -Fps '$Fps'. Use auto, 24000/1001, 24, 50 or 60000/1001." }
+if (-not $fpsMap.ContainsKey($fpsKey)) {
+    $fpsVal = ConvertTo-Rational $fpsKey
+    if ($fpsVal -le 0) { throw "Cannot read -Fps '$Fps'. Use auto, a number or a fraction such as 24000/1001." }
+    if (-not $NoLimits) { Write-Warning "$fpsKey fps is outside the Blu-ray 3D format (24000/1001, 24, 50 or 60000/1001)." }
+    $fpsMap[$fpsKey] = @{ Val = $fpsVal; Mux = $fpsVal.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture) }
+}
 $fpsX264 = $fpsKey
-if ($layout.Layout -eq 'frames') { $fpsX264 = switch ($fpsKey) { '24000/1001' { '48000/1001' } '24' { '48' } '50' { '100' } default { '120000/1001' } } }
+# Frame-sequential input carries two pictures per output frame.
+if ($layout.Layout -eq 'frames') { $n, $d = $fpsKey -split '/'; $fpsX264 = (2 * [double]$n).ToString([Globalization.CultureInfo]::InvariantCulture) + $(if ($d) { "/$d" }) }
 $fpsMux = $fpsMap[$fpsKey].Mux
 $keyint = [int][math]::Round($fpsMap[$fpsKey].Val)
 
 # Geometry: per-eye canvas is fixed by the Blu-ray profile; the eye picture is fitted into it keeping its display aspect ratio.
 $canvasH = $EyeHeight
-$canvasW = if ($EyeHeight -eq 1080) { 1920 } else { 1280 }
+$canvasW = 2 * [int][math]::Round($EyeHeight * 16 / 9 / 2)
+if (-not $NoLimits -and $EyeHeight -notin 720, 1080) { Write-Warning "$EyeHeight lines per eye is outside the Blu-ray 3D format (1080 or 720)." }
 
 switch ($layout.Layout) {
     'sbs' {
@@ -281,12 +302,27 @@ foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
 }
 $tsOverhead = 1.04
 $videoRoom = [int][math]::Floor(($muxCap - 400 - $audioKbps) / $tsOverhead / 0.6)
-if ($videoRoom -lt 5000) { throw "The audio tracks need $audioKbps kb/s, which leaves too little for the video." }
-if ($MaxBitrate -gt $videoRoom) {
-    Write-Warning "Video peak lowered from $MaxBitrate to $videoRoom kb/s to make room for audio and transport overhead."
-    $MaxBitrate = $videoRoom
+$userPeak = $PSBoundParameters.ContainsKey('MaxBitrate')
+$muxLimit = "--maxbitrate=$muxCap"
+$presetArgs = "--mvc-bluray3d --level 4.1 --keyint $keyint"
+$rateArgs = ''
+if ($NoLimits) {
+    $muxLimit = ''
+    $presetArgs = "--mvc --aud --slices 4 --bframes 3 --ref 4 --keyint $keyint"
 }
-Write-Host "Limits: video peak $MaxBitrate kb/s, buffer $BufSize kbit, audio $audioKbps kb/s"
+elseif (-not $userPeak -and $MaxBitrate -gt $videoRoom) {
+    $MaxBitrate = [math]::Max(8000, $videoRoom)
+    Write-Warning "Video peak set to $MaxBitrate kb/s to make room for audio; -MaxBitrate overrides this."
+}
+if (-not $NoLimits -or $userPeak) {
+    $rateArgs = "--mvc-combined-vbv-maxrate $MaxBitrate --mvc-combined-vbv-bufsize $BufSize"
+    if (-not $NoLimits -and $MaxBitrate -gt $videoRoom) {
+        $muxLimit = "--maxbitrate=$([int][math]::Ceiling(0.6 * $MaxBitrate * $tsOverhead + $audioKbps + 400))"
+        Write-Warning "A video peak of $MaxBitrate kb/s can pass the 48 Mb/s a standard player reads from a disc."
+    }
+    Write-Host "Video peak $MaxBitrate kb/s, buffer $BufSize kbit, audio $audioKbps kb/s"
+}
+else { Write-Host 'No bitrate limits' }
 
 if (-not $OutDir) { $OutDir = Split-Path -Parent $inputFull }
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
@@ -302,7 +338,7 @@ try {
     $mvcTemp = Join-Path $temp 'stereo.mvc'
     $bat = Join-Path $temp 'encode.bat'
     $pathDirs = (@((Split-Path -Parent $ffmpeg), (Split-Path -Parent $x264)) | Select-Object -Unique) -join ';'
-    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 --mvc --mvc-layout $($layout.Layout) --preset $Preset --force-cfr --output-csp i420 $(if ($TargetBitrate -gt 0) { "--mvc-combined-bitrate $TargetBitrate" } else { "--crf $Crf" }) --mvc-combined-vbv-maxrate $MaxBitrate --mvc-combined-vbv-bufsize $BufSize --bluray-compat --level 4.1 --keyint $keyint --bframes 3 --ref 4 --slices 4 --aud --colorprim bt709 --transfer bt709 --colormatrix bt709 --rc-lookahead 60"
+    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout) --preset $Preset --force-cfr --output-csp i420 $(if ($TargetBitrate -gt 0) { "--mvc-combined-bitrate $TargetBitrate" } else { "--crf $Crf" }) $rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 --rc-lookahead 60 $X264Args"
     $inputArgs = "-i `"$(Format-Bat $inputFull)`""
     $stripSei = ''
     # Some ffmpeg builds reject H.264 streams that carry both container and in-band stereo metadata; the SEI is not needed for decoding.
@@ -361,7 +397,7 @@ try {
     }
 
     if ($Output -eq 'mvc') {
-        $finalMvc = Join-Path $OutDir ($baseName + '.mvc')
+        $finalMvc = Join-Path $OutDir ($outName + '.mvc')
         Copy-Item -LiteralPath $mvcTemp -Destination $finalMvc -Force
         Write-Host "Created $finalMvc"
         return
@@ -383,7 +419,7 @@ try {
     $inputFwd = $inputFull -replace '\\', '/'
     $mvcFwd = $mvcTemp -replace '\\', '/'
     $metaPath = Join-Path $temp 'remux.meta'
-    $metaLines = @("MUXOPT --blu-ray --maxbitrate=$muxCap")
+    $metaLines = @("MUXOPT --blu-ray $muxLimit")
     # tsMuxeR numbers a combined AVC/MVC track's MVC part 1 and its AVC part 2.
     $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux, insertSEI"
     $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux, insertSEI"
@@ -407,13 +443,16 @@ try {
     }
     [System.IO.File]::WriteAllText($metaPath, ($metaLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
-    $finalIso = Join-Path $OutDir ($baseName + '.iso')
+    $finalIso = Join-Path $OutDir ($outName + '.iso')
     $ErrorActionPreference = 'Continue'
     & $tsmuxer $metaPath $finalIso 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable muxLog | Out-Host
     $muxExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($muxExit -ne 0 -or -not (Test-Path -LiteralPath $finalIso)) { $failed = $true; throw "tsMuxeR failed. Files kept in $temp" }
-    if (($muxLog -join "`n") -match 'after (they are|it is) due|above the (limit|read rate)') { $failed = $true; throw "tsMuxeR reports late data or a rate above the limit; do not use '$finalIso'. Files kept in $temp" }
+    if (($muxLog -join "`n") -match 'after (they are|it is) due|above the (limit|read rate)') {
+        if (-not $NoLimits -and -not $userPeak -and -not $X264Args) { $failed = $true; throw "tsMuxeR reports late data or a rate above the limit; do not use '$finalIso'. Files kept in $temp" }
+        Write-Warning 'tsMuxeR reports late data or a rate above the limit; a standard player may not keep up.'
+    }
     (Get-Content (Join-Path $temp 'encode.log') -ErrorAction SilentlyContinue) -match 'kb/s total' | Out-Host
     Write-Host "Created $finalIso"
 }

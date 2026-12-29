@@ -131,16 +131,24 @@ For additional encoder options, run `x264 --fullhelp`. The normal 2D x264 option
 python tools\check-bd3d.py out\movie.full_tab.iso
 ```
 
-With `--bluray-compat` the encoder refuses settings outside the format and exits with an error if a buffer limit is broken:
+By default everything stays safe for real discs and standard players. The encoder does this with one preset, `--mvc-bluray3d`:
 
-| Limit | Value |
+| Setting | Preset value |
 | --- | --- |
-| Both views together | 48000 kb/s |
-| Base view / dependent view | 40000 / 35000 kb/s, 30000 kbit buffer each |
-| Pictures | 1920x1080 at 23.976/24, 1280x720 at 23.976/24/50/59.94 |
-| Structure | 4 slices per view, level 4.1, keyframe at least once a second |
+| Peak of both views together | 36000 kb/s, 20000 kbit buffer |
+| Structure | level 4.1, 4 slices per view, 3 B pictures, 4 references, a keyframe every second |
 
-The script also caps the clip of each view at 24 Mb/s, so video, audio and overhead of both views together cannot pass the 48 Mb/s read rate of a player at any moment. It lowers the video peak when large audio tracks need the room.
+It is only a preset. Every option given explicitly overrides it, with a warning when the result leaves the Blu-ray 3D format. Without the preset nothing is limited.
+
+The script also caps the clip of each view at 24 Mb/s, so that video, audio and overhead of both views together stay within the 48 Mb/s a standard player reads.
+
+For players that can do more, or files that never go on a disc:
+
+```powershell
+.\encode-mvc.ps1 movie.full_tab.mkv -MaxBitrate 80000 -BufSize 60000   # your own peak
+.\encode-mvc.ps1 movie.full_tab.mkv -NoLimits                          # no limits, source frame rate
+.\encode-mvc.ps1 movie.full_tab.mkv -X264Args "--mvc-inter-b --ref 6"  # any x264 option, overrides the script
+```
 
 ## Current limitations
 
