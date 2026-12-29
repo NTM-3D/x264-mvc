@@ -90,9 +90,9 @@ static int mvc_open( mvc_view_t *view, const x264_param_t *source, unsigned mask
     p->b_sliced_threads = 1;
     p->i_bframe_adaptive = X264_B_ADAPT_NONE;
     p->i_scenecut_threshold = 0;
-    /* With slice threading the slice count IS the thread count. Blu-ray wants
-     * four slices per picture; the CPU count must not decide this. */
-    int slices = p->i_slice_count > 0 ? p->i_slice_count : 4;
+    /* With slice threading the slice count IS the thread count. Blu-ray 3D wants
+     * six slices per view; the CPU count must not decide this. */
+    int slices = p->i_slice_count > 0 ? p->i_slice_count : opt->bluray3d ? 6 : 4;
     p->i_threads = opt->bluray3d || p->b_bluray_compat || p->i_slice_count > 0 ? slices : MVC_MIN( view_threads, slices );
     p->i_slice_count = 0;
     if( dependent && mask ) p->analyse.i_weighted_pred = X264_WEIGHTP_NONE;
@@ -259,6 +259,7 @@ typedef struct {
     int64_t written;
     x264_mvc_hrd_t hrd, view_hrd[2];
     int combined_hrd, view_vbv;
+    x264_mvc_bluray_t bluray;
     int64_t violations;
     double view_bits[2], peak_bits;
 } mvc_pair_state_t;
@@ -330,8 +331,9 @@ static int mvc_pair_feed( mvc_pair_state_t *s, x264_picture_t *input )
     }
     if( !s->stats_only )
     {
-        /* Count the MVC NAL headers too: prefix NAL, and 3 bytes per slice. */
-        size_t bytes[2] = { (size_t)base_job->base_size + 8, (size_t)size + 3 * (size_t)dep_count };
+        /* Count what the MVC structure adds too: 3 bytes per slice, prefix NAL or nested messages. */
+        size_t bytes[2] = { (size_t)base_job->base_size + (s->bluray.frame_rate ? 0 : 8), (size_t)size + 3 * (size_t)dep_count +
+                            (s->bluray.frame_rate ? 24 + (dep_meta.b_keyframe ? 72 + s->bluray.gop : 0) : 0) };
         if( s->view_vbv )
         {
             mvc_account( s, &s->view_hrd[0], "base view", bytes[0] );
@@ -349,7 +351,7 @@ static int mvc_pair_feed( mvc_pair_state_t *s, x264_picture_t *input )
         return -1;
     if( !s->stats_only &&
         x264_mvc_write_au( s->out, s->depout, base_job->nals, base_job->nal_count,
-                           dep_nals, dep_count, s->level, s->mask ) )
+                           dep_nals, dep_count, s->level, s->mask, &s->bluray ) )
         return -1;
     s->pending_head = base_job->next;
     if( !s->pending_head ) s->pending_tail = NULL;
@@ -494,6 +496,16 @@ static int mvc_split( int *base, int *dep, int total, int percent )
     return -1;
 }
 
+/* Frame rate codes of the disc format. */
+static int mvc_disc_rate( const x264_param_t *p )
+{
+    static const struct { int num, den, code; } rate[] = { {24000,1001,1}, {24,1,2}, {25,1,3}, {30000,1001,4}, {50,1,6}, {60000,1001,7} };
+    for( int i = 0; i < 6; i++ )
+        if( (int64_t)p->i_fps_num * rate[i].den == (int64_t)p->i_fps_den * rate[i].num )
+            return rate[i].code;
+    return 0;
+}
+
 /* --mvc-bluray3d: fill in what the user left open. A player reads a disc at
  * 48 Mb/s, both views, audio and overhead included, and the clip of the second
  * view at 35 Mb/s. Explicit settings always win; they only get a warning. */
@@ -516,20 +528,19 @@ static void mvc_bluray_preset( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, i
         p->i_nal_hrd = X264_NAL_HRD_VBR;
     }
 
-    int film = fabs( fps - 24 ) < .001 || fabs( fps - 24000./1001 ) < .001;
-    int fast = fabs( fps - 50 ) < .001 || fabs( fps - 60000./1001 ) < .001;
-    int dpb = MVC_MIN( 6, 32768 / (((w+15)/16) * ((h+15)/16)) );
+    /* The limits below: BDA white paper 2.B, July 2011, Figure 6-3 and Annex A. */
+    int rate = mvc_disc_rate( p );
 #define BD_WARN( cond, ... ) if( cond ) fprintf( stderr, "x264 MVC [warning]: outside the Blu-ray 3D format: " __VA_ARGS__ )
-    BD_WARN( !(w == 1920 && h == 1080 && film) && !(w == 1280 && h == 720 && (film || fast)),
-             "%dx%d at %.3f fps\n", w, h, fps );
-    BD_WARN( o->combined_vbv_maxrate > 48000 || p->rc.i_vbv_max_bitrate > 40000 || o->dependent_vbv_maxrate > 35000,
-             "peak above 48000 kb/s combined, 40000 base or 35000 dependent\n" );
+    BD_WARN( !(w == 1920 && h == 1080 && rate == 1) && !(w == 1280 && h == 720 && rate >= 6),
+             "%dx%d at %.3f fps; 3D discs hold 1920x1080 at 24000/1001 or 1280x720 at 50 or 60000/1001\n", w, h, fps );
+    BD_WARN( o->combined_vbv_maxrate > (p->b_deblocking_filter ? 48000 : 60000) || p->rc.i_vbv_max_bitrate > 40000 || o->dependent_vbv_maxrate > 40000,
+             "peak above 40000 kb/s for a view, or combined above 48000 (60000 with --no-deblock)\n" );
     BD_WARN( p->rc.i_vbv_buffer_size > 30000 || o->dependent_vbv_bufsize > 30000 || o->combined_vbv_bufsize > 60000,
              "buffer above 30000 kbit per view\n" );
     BD_WARN( p->i_level_idc > 41, "level above 4.1\n" );
     BD_WARN( p->i_keyint_max > (int)(fps + .5), "more than one second between keyframes\n" );
-    BD_WARN( p->i_bframe > 3 || p->i_frame_reference > dpb || p->i_dpb_size > dpb, "too many B or reference pictures\n" );
-    BD_WARN( p->i_slice_count > 0 && p->i_slice_count != 4, "not four slices per view\n" );
+    BD_WARN( p->i_bframe > 3 || p->i_frame_reference > 3 || p->i_dpb_size > 3, "more than 3 B or 3 reference pictures per view\n" );
+    BD_WARN( p->i_slice_count > 0 && p->i_slice_count < 6, "less than six slices per view\n" );
 #undef BD_WARN
 }
 
@@ -652,7 +663,7 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
         {
             /* Only the total counts. Limits of a single view are its own ceiling. */
             if( *rate <= 0 ) *rate = MVC_MIN( opt->combined_vbv_maxrate, opt->bluray3d ? 40000 : INT_MAX );
-            if( *dep_rate <= 0 ) *dep_rate = MVC_MIN( opt->combined_vbv_maxrate, opt->bluray3d ? 35000 : INT_MAX );
+            if( *dep_rate <= 0 ) *dep_rate = MVC_MIN( opt->combined_vbv_maxrate, opt->bluray3d ? 40000 : INT_MAX );
             if( *buf <= 0 ) *buf = MVC_MIN( opt->combined_vbv_bufsize, opt->bluray3d ? 30000 : INT_MAX );
             if( *dep_buf <= 0 ) *dep_buf = MVC_MIN( opt->combined_vbv_bufsize, opt->bluray3d ? 30000 : INT_MAX );
             shared.vbv = 1;
@@ -692,13 +703,13 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
         if( !trace || fprintf( trace, "pair,base_bytes,dependent_bytes,total_bytes,cpb_fill_kbit\n" ) < 0 )
             goto done;
     }
-    output = stats_only ? NULL : (!strcmp( opt->output_filename, "-" ) ? stdout : fopen( opt->output_filename, "wb" ));
+    output = stats_only ? NULL : (!strcmp( opt->output_filename, "-" ) ? stdout : fopen( opt->output_filename, "w+b" ));
     if( !stats_only && !output ) goto done;
     dependent_output = output;
     if( opt->dependent_filename && !stats_only )
     {
         dependent_output = !strcmp( opt->dependent_filename, "-" ) ? stdout :
-            fopen( opt->dependent_filename, "wb" );
+            fopen( opt->dependent_filename, "w+b" );
         if( !dependent_output || dependent_output == output ) goto done;
     }
     /* In MVC mode --threads is a *combined* budget, not per-eye. Reserve
@@ -730,6 +741,13 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     pair.mask = opt->prediction_mask;
     pair.stats_only = stats_only;
     pair.trace = trace;
+    if( opt->bluray3d )
+    {
+        pair.bluray.frame_rate = mvc_disc_rate( &settings );
+        pair.bluray.gop = MVC_MIN( settings.i_keyint_max, 120 );
+        if( !pair.bluray.frame_rate )
+            fprintf( stderr, "x264 MVC [warning]: no disc frame rate code, so no offset metadata\n" );
+    }
     if(combined_hrd) { pair.hrd=aggregate; pair.combined_hrd=1; }
     if( !stats_only && base.param.rc.i_vbv_max_bitrate > 0 && base.param.rc.i_vbv_buffer_size > 0 )
     {
@@ -827,6 +845,7 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
         written = pair.written;
     }
     if( trace && fflush( trace ) ) goto done;
+    if( !stats_only && x264_mvc_bluray_finish( dependent_output, &pair.bluray ) ) goto done;
     if( x264_encoder_delayed_frames( dependent.encoder ) || written != submitted ||
         (output && fflush( output )) || (dependent_output && dependent_output != output && fflush( dependent_output )) ) goto done;
     if( !stats_only && written )

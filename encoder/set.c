@@ -104,8 +104,8 @@ void x264_sps_init( x264_sps_t *sps, int i_id, x264_param_t *param )
 
     sps->i_id = i_id;
     /* x264-mvc: the dependent-view SPS is serialized as the subset SPS.  Its
-     * VUI carries the same timing and HRD fields as the base view, as Blu-ray 3D
-     * discs do: hardware decoders show no picture at all without valid timing.
+     * VUI carries the same timing and HRD fields as the base view, as the
+     * Blu-ray 3D format requires (BDA white paper 2.B, July 2011, Annex A.3.1).
      * Internal DPB sizing stays per view. */
     sps->b_mvc_dependent = param->b_mvc_force_high && i_id != 0;
     sps->i_mb_width = ( param->i_width + 15 ) / 16;

@@ -987,7 +987,7 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "\n" );
     H0( "MVC stereo (opt-in; 2D options above remain unchanged):\n" );
     H0( "      --mvc                      Enable two-view MVC Annex-B encoding\n" );
-    H0( "      --mvc-bluray3d             Preset for Blu-ray 3D discs: MVC with peak 40000 kb/s, level 4.1, 4 slices,\n"
+    H0( "      --mvc-bluray3d             Preset for Blu-ray 3D discs: MVC with peak 40000 kb/s, level 4.1, 6 slices,\n"
         "                                 one keyframe per second. Any option given explicitly overrides it.\n" );
     H0( "      --mvc-layout <sbs|tb|frames|separate>   Stereo input arrangement (default sbs)\n" );
     H0( "      --mvc-right <path>         Second eye for --mvc-layout separate\n" );
@@ -1523,10 +1523,12 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
         opt->mvc.enabled = 1;
         param->b_bluray_compat = 1;
         param->b_aud = 1;
+        param->b_pic_struct = 1;
         param->i_level_idc = 41;
-        param->i_slice_count = 4;
+        param->i_slice_count = 6;
         param->i_bframe = 3;
-        param->i_frame_reference = 4;
+        param->i_frame_reference = 3;
+        param->vui.i_sar_width = param->vui.i_sar_height = 1;
         param->analyse.i_weighted_pred = X264_MIN( param->analyse.i_weighted_pred, X264_WEIGHTP_SIMPLE );
         param->i_keyint_max = -1; /* one second, once the frame rate is known */
         b_user_ref = 1;
