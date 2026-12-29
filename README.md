@@ -179,6 +179,7 @@ Everything in this chapter is done by the script, not by the encoder. It needs f
 .\encode-mvc.ps1 movie.full_tab.mkv -Target max -Crf 14          # the most the format allows: 64 Mb/s
 .\encode-mvc.ps1 movie.full_tab.mkv -Target max -MaxBitrate 48000 # in between, deblocking stays on
 .\encode-mvc.ps1 movie.hsbs.mp4 -EyeHeight 720                   # 1280x720 per eye
+.\encode-mvc.ps1 clip60.fsbs.mp4 -HighFps blend                  # 60 fps source, stay at 1920x1080
 .\encode-mvc.ps1 movie.mkv -Format ftab -Output mvc              # name the layout; only the video stream
 .\encode-mvc.ps1 movie.full_tab.mkv -TwoPass -TargetBitrate 25000
 ```
@@ -200,6 +201,7 @@ For players that can do more, or files that never go on a disc:
 | `-Crf`, `-TargetBitrate`, `-TwoPass`, `-Preset` | Quality or average bitrate, as in x264 |
 | `-Format`, `-IgnoreSar` | 3D layout, when the file name does not tell; ignore the source's pixel aspect |
 | `-EyeHeight 1080\|720`, `-Fps` | Picture size per eye and frame rate |
+| `-HighFps 720p\|drop\|blend` | What to do with a source of more than 24 fps, see below; without it the script asks |
 | `-Output iso\|mvc`, `-OutDir`, `-Name` | What to write and where |
 | `-NoLimits`, `-X264Args` | Leave the Blu-ray 3D limits; extra encoder options |
 
@@ -209,6 +211,7 @@ What it does besides calling the encoder:
 
 - **Picture:** scales each eye into 1920x1080 or 1280x720 with the right proportions and black bars.
 - **Frame rate:** picks one the 3D format has. 24 fps and 60 fps sources play 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
+- **Sources above 24 fps:** the 3D format has 1920x1080 at 23.976 fps only. `-HighFps 720p` keeps every picture at 1280x720. `drop` and `blend` keep 1920x1080: `drop` leaves pictures out (sharp, less even motion), `blend` averages them (even motion, softer where things move). Without the option the script asks before it starts; when nobody can answer, as in a scheduled job, it stops and says so.
 - **Sound and subtitles:** copies what a disc can hold, converts other sound to AC-3 640 kb/s, and has text subtitles drawn as pictures.
 - **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`).
 

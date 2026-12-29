@@ -28,6 +28,12 @@
   How the eyes share the peak: auto (each gets what its content needs), even, or a fixed percentage for the base view.
 .PARAMETER DiscRate
   Read rate in kb/s for everything together: both eyes, audio and overhead (default 48000, or 64000 with -Target max).
+.PARAMETER HighFps
+  What to do with a source of more than 24 fps, as Blu-ray 3D has 1920x1080 at 23.976 fps only:
+    720p   1280x720 at 59.94 or 50 fps, keeps every picture
+    drop   1920x1080, leaves pictures out: sharp, but motion is less even
+    blend  1920x1080, averages the pictures: even motion, but moving things are softer
+  Without it the script asks, unless -EyeHeight 720, -Fps or -NoLimits already answers the question.
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
@@ -44,6 +50,7 @@ param(
     [string]$Name = '',
     [ValidateRange(64, 4320)][int]$EyeHeight = 1080,
     [string]$Fps = 'auto',
+    [ValidateSet('ask', '720p', 'drop', 'blend')][string]$HighFps = 'ask',
     [double]$Crf = 18,
     [ValidateSet('disc', 'max')][string]$Target = 'disc',
     [int]$MaxBitrate = 0,
@@ -66,7 +73,7 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB.mp4) unless -Format is given.'
     exit
@@ -255,6 +262,26 @@ $fpsMap = @{
 # Frame-sequential input interleaves both eyes, so the per-eye rate is half the stream rate.
 if ($layout.Layout -eq 'frames') { $srcFps = $srcFps / 2 }
 $fpsKey = $Fps.Trim()
+# More than 24 fps does not fit 1920x1080 in 3D: the user decides what gives way.
+$fixedHeight = $PSBoundParameters.ContainsKey('EyeHeight')
+if ($HighFps -eq '720p' -and $fixedHeight -and $EyeHeight -ne 720) { throw "-HighFps 720p and -EyeHeight $EyeHeight contradict each other." }
+if ($HighFps -eq 'ask' -and $srcFps -gt 24.5 -and $EyeHeight -ne 720 -and $fpsKey -eq 'auto' -and -not $NoLimits) {
+    $choices = @(if (-not $fixedHeight) { '720p' }) + 'drop', 'blend'
+    $about = @{
+        '720p'  = '1280x720, keeps every picture'
+        'drop'  = '1920x1080 at 23.976 fps, leaves pictures out: sharp, but motion is less even'
+        'blend' = '1920x1080 at 23.976 fps, averages the pictures: even motion, but moving things are softer'
+    }
+    if ([Console]::IsInputRedirected) { throw "The source has $($srcFps.ToString('0.##')) fps, and Blu-ray 3D has 1920x1080 at 23.976 fps only. Choose with -HighFps $($choices -join ', ')." }
+    Write-Host "The source has $($srcFps.ToString('0.##')) fps. Blu-ray 3D has 1920x1080 at 23.976 fps only. What should be done?"
+    for ($i = 0; $i -lt $choices.Count; $i++) { Write-Host "  $($i + 1). $($choices[$i].PadRight(5))  $($about[$choices[$i]])" }
+    while ($HighFps -eq 'ask') {
+        $answer = "$(Read-Host "Choose 1-$($choices.Count) (-HighFps skips this question)")".Trim()
+        if ($answer -match '^[1-9]$' -and [int]$answer -le $choices.Count) { $HighFps = $choices[[int]$answer - 1] }
+        elseif ($answer -in $choices) { $HighFps = $answer }
+    }
+}
+if ($HighFps -eq '720p' -and $srcFps -gt 24.5) { $EyeHeight = 720 }
 if ($fpsKey -eq 'auto') {
     if ($NoLimits) { $fpsKey = if ($layout.Layout -ne 'frames' -and $vs.avg_frame_rate -match '^[1-9]') { $vs.avg_frame_rate -replace '/1$', '' } else { $srcFps.ToString('0.######', [Globalization.CultureInfo]::InvariantCulture) } }
     elseif ($EyeHeight -eq 720) { $fpsKey = if ([math]::Abs($srcFps - 25) -lt 0.05 -or [math]::Abs($srcFps - 50) -lt 0.05) { '50' } else { '60000/1001' } }
@@ -272,8 +299,11 @@ if (-not $NoLimits -and $fpsKey -notin $fpsOk) { Write-Warning "$fpsKey fps at $
 # 24 -> 24000/1001 and 60 -> 60000/1001: play every picture 0.1 % slower instead of dropping one in a thousand.
 $slow = [math]::Abs($srcFps / $fpsMap[$fpsKey].Val - 1.001) -lt 0.0002
 $fpsX264 = $fpsKey
+$fewer = $srcFps / $fpsMap[$fpsKey].Val -gt 1.002
+# Leaving out or blending pictures of a frame-sequential source would mix up the eyes: put them side by side first.
+$pairEyes = $fewer -and $layout.Layout -eq 'frames'
 # Frame-sequential input carries two pictures per output frame.
-if ($layout.Layout -eq 'frames') { $n, $d = $fpsKey -split '/'; $fpsX264 = (2 * [double]$n).ToString([Globalization.CultureInfo]::InvariantCulture) + $(if ($d) { "/$d" }) }
+if ($layout.Layout -eq 'frames' -and -not $pairEyes) { $n, $d = $fpsKey -split '/'; $fpsX264 = (2 * [double]$n).ToString([Globalization.CultureInfo]::InvariantCulture) + $(if ($d) { "/$d" }) }
 $fpsMux = $fpsMap[$fpsKey].Mux
 $keyint = [int][math]::Round($fpsMap[$fpsKey].Val)
 
@@ -299,7 +329,9 @@ switch ($layout.Layout) {
 if ($dar -ge $canvasW / $canvasH) { $fitW = $canvasW; $fitH = [math]::Min($canvasH, (Get-Even ($canvasW / $dar))) }
 else { $fitH = $canvasH; $fitW = [math]::Min($canvasW, (Get-Even ($canvasH * $dar))) }
 $fitFilter = "scale=${fitW}:${fitH}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,pad=${canvasW}:${canvasH}:(ow-iw)/2:(oh-ih)/2:black"
-$tail = "$(if ($slow) { 'settb=AVTB,setpts=PTS*1001/1000,' })fps=$fpsX264,format=yuv420p"
+# Blending: five steps per output picture, so that each one is the average of the source over exactly its own time.
+$blend = if ($HighFps -eq 'blend' -and $fewer) { "fps=5*$fpsKey,tmix=frames=5,trim=start_frame=4,framestep=5,setpts=PTS-4/(5*$fpsKey)/TB," } else { '' }
+$tail = "$(if ($slow) { 'settb=AVTB,setpts=PTS*1001/1000,' })${blend}fps=$fpsX264,format=yuv420p"
 
 switch ($layout.Layout) {
     'sbs' {
@@ -311,8 +343,9 @@ switch ($layout.Layout) {
         $vf = "-filter_complex `"[0:v]crop=iw:ih/2:0:0,$fitFilter[t];[0:v]crop=iw:ih/2:0:ih/2,$fitFilter[b];[t][b]vstack,$tail`""
     }
     'frames' {
-        $res = "${canvasW}x$canvasH"
-        $vf = "-vf `"$fitFilter,$tail`""
+        $res = "$($canvasW * $(if ($pairEyes) { 2 } else { 1 }))x$canvasH"
+        $vf = "-vf `"$fitFilter,$(if ($pairEyes) { 'stereo3d=al:sbsl,' })$tail`""
+        if ($pairEyes) { $layout.Layout = 'sbs' }
     }
 }
 Write-Host ("Input : {0}x{1} (SAR {2:N3}), {3:N3} fps" -f $srcW, $srcH, $sar, $srcFps)
