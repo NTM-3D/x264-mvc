@@ -987,7 +987,7 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "\n" );
     H0( "MVC stereo (opt-in; 2D options above remain unchanged):\n" );
     H0( "      --mvc                      Enable two-view MVC Annex-B encoding\n" );
-    H0( "      --mvc-bluray3d             Preset for Blu-ray 3D discs: MVC with peak 36000 kb/s, level 4.1, 4 slices,\n"
+    H0( "      --mvc-bluray3d             Preset for Blu-ray 3D discs: MVC with peak 40000 kb/s, level 4.1, 4 slices,\n"
         "                                 one keyframe per second. Any option given explicitly overrides it.\n" );
     H0( "      --mvc-layout <sbs|tb|frames|separate>   Stereo input arrangement (default sbs)\n" );
     H0( "      --mvc-right <path>         Second eye for --mvc-layout separate\n" );
@@ -1004,6 +1004,9 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "      --mvc-combined-bitrate <kbps>      Average bitrate target for both views together\n" );
     H0( "      --mvc-combined-vbv-maxrate <kbps>  Combined elementary-stream peak rate\n" );
     H0( "      --mvc-combined-vbv-bufsize <kbit>  Combined elementary-stream CPB size\n" );
+    H0( "      --mvc-split <auto|even|1-99>       How the views share the combined limits (default auto)\n"
+        "                                          auto: each view gets what its content needs\n"
+        "                                          even or a number: fixed percentage for the base view\n" );
     H0( "      MVC --pass 1/2 uses --stats.base and --stats.dependent; pass 1 emits no video\n" );
     H0( "      --mvc-serial               Disable cross-view pipeline (diagnostics)\n" );
     H0( "      --mvc-pipeline-depth <1-8>  Bounded pipeline queue (default 3)\n" );
@@ -1063,6 +1066,7 @@ typedef enum
     OPT_MVC_NO_JOINT_RATECONTROL,
     OPT_MVC_RC_TRACE,
     OPT_MVC_COMBINED_BITRATE,
+    OPT_MVC_SPLIT,
     OPT_MVC_COMBINED_VBV_MAXRATE,
     OPT_MVC_COMBINED_VBV_BUFSIZE,
     OPT_MVC_SERIAL,
@@ -1090,6 +1094,7 @@ static struct option long_options[] =
     { "mvc-no-inter-b",       no_argument,       NULL, OPT_MVC_NO_INTER_B },
     { "mvc-no-joint-ratecontrol", no_argument, NULL, OPT_MVC_NO_JOINT_RATECONTROL },
     { "mvc-rc-trace", required_argument, NULL, OPT_MVC_RC_TRACE },
+    { "mvc-split", required_argument, NULL, OPT_MVC_SPLIT },
     { "mvc-combined-bitrate", required_argument, NULL, OPT_MVC_COMBINED_BITRATE },
     { "mvc-combined-vbv-maxrate", required_argument, NULL, OPT_MVC_COMBINED_VBV_MAXRATE },
     { "mvc-combined-vbv-bufsize", required_argument, NULL, OPT_MVC_COMBINED_VBV_BUFSIZE },
@@ -1628,6 +1633,17 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 else opt->mvc.combined_vbv_bufsize=value;
                 break;
             }
+            case OPT_MVC_SPLIT:
+                b_mvc_option = 1;
+                if( !strcasecmp( optarg, "auto" ) ) opt->mvc.base_percent = 0;
+                else if( !strcasecmp( optarg, "even" ) ) opt->mvc.base_percent = 50;
+                else
+                {
+                    opt->mvc.base_percent = atoi( optarg );
+                    FAIL_IF_ERROR( opt->mvc.base_percent < 1 || opt->mvc.base_percent > 99,
+                                   "--mvc-split takes auto, even, or the base view's percentage\n" );
+                }
+                break;
             case OPT_MVC_SERIAL: b_mvc_option = 1; opt->mvc.serial_mode = 1; break;
             case OPT_MVC_PIPELINE_DEPTH:
             {

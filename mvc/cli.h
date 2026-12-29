@@ -15,6 +15,7 @@ typedef struct {
     const char *dependent_filename;
     const char *output_filename;
     int user_fps;
+    int base_percent; /* fixed part of the combined limits for the base view; 0: follow the content */
     int bluray3d; /* preset: safe Blu-ray 3D values for everything not set explicitly */
     int requested_frames;
     int serial_mode; /* Disables cross-view producer/consumer overlap, for diagnostics. */
