@@ -451,9 +451,11 @@ try {
         if ($t.Type -eq 'H.264') { continue }
         if ($t.Codec -match '^V_') { continue }
         $lang = if ($t.Lang) { ", lang=$($t.Lang)" } else { '' }
+        # tsMuxeR draws text subtitles as pictures and needs the picture size for that.
+        if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux" }
         if ($t.Codec -match '^S_' -and $slow) {
             # Copied with its times stretched like the picture.
-            $subs = Join-Path $temp "subs_$($t.Id).mks"
+            $subs = Join-Path $temp "subs_$($t.Id).mkv"
             $ErrorActionPreference = 'Continue'
             & $ffmpeg -v error -y -itsscale 1.001 -i $inputFull -map "0:$([int]$t.Id - 1)" -c copy $subs 2>&1 | Out-Host
             $ErrorActionPreference = $prevEap
