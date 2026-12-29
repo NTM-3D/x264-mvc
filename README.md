@@ -170,7 +170,7 @@ The values follow the public [BDA white paper 2.B, July 2011](https://web.archiv
 
 ### Speed
 
-Both views are encoded at the same time, the second one a picture behind the first. On an 8-core, 16-thread CPU with `--preset slower` this raised the speed on a 1080p film clip from 11.3 to 16.4 picture pairs per second. While the peak is not reached, the output is bit for bit the same as with the views in turn (`--mvc-serial`). Near the peak two runs can differ slightly, as in any x264 encode with sliced threads and a peak.
+Both views are encoded at the same time, the second one a picture behind the first. On an 8-core, 16-thread CPU with `--mvc-bluray3d --preset slower`, a 1080p film clip runs at 20 picture pairs per second that way, and at 12.6 with the views in turn. While the peak is not reached, the output is bit for bit the same as with the views in turn (`--mvc-serial`). Near the peak two runs can differ slightly, as in any x264 encode with sliced threads and a peak.
 
 Each view uses one thread per slice, so more slices would use more threads, but every slice costs quality. The presets stay at the six the format requires.
 
