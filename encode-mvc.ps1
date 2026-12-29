@@ -61,7 +61,7 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24|24000/1001|...] [-Crf n] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-Crf n] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB.mp4) unless -Format is given.'
     exit
@@ -232,7 +232,8 @@ $duration = 0.0
 $durText = & $ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$inputFull"
 if ($durText) { [void][double]::TryParse(($durText | Select-Object -First 1), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$duration) }
 
-# Output frame rate (Blu-ray 3D: 1080p24/23.976, 720p 23.976/24/50/59.94)
+# Output frame rate. Blu-ray 3D has 1920x1080 at 24000/1001 and 1280x720 at 50 or 60000/1001 only;
+# exactly 24 fps is a 2D format (BDA white paper 2.B, July 2011, 6.2).
 $fpsMap = @{
     '24000/1001' = @{ Val = 24000 / 1001; Mux = '23.976' }
     '24'         = @{ Val = 24; Mux = '24' }
@@ -244,9 +245,7 @@ if ($layout.Layout -eq 'frames') { $srcFps = $srcFps / 2 }
 $fpsKey = $Fps.Trim()
 if ($fpsKey -eq 'auto') {
     if ($NoLimits) { $fpsKey = if ($layout.Layout -ne 'frames' -and $vs.avg_frame_rate -match '^[1-9]') { $vs.avg_frame_rate -replace '/1$', '' } else { $srcFps.ToString('0.######', [Globalization.CultureInfo]::InvariantCulture) } }
-    elseif ([math]::Abs($srcFps - 24) -lt 0.05) { $fpsKey = '24' }
-    elseif ($EyeHeight -eq 720 -and $srcFps -ge 55) { $fpsKey = '60000/1001' }
-    elseif ($EyeHeight -eq 720 -and $srcFps -ge 45) { $fpsKey = '50' }
+    elseif ($EyeHeight -eq 720) { $fpsKey = if ([math]::Abs($srcFps - 25) -lt 0.05 -or [math]::Abs($srcFps - 50) -lt 0.05) { '50' } else { '60000/1001' } }
     else { $fpsKey = '24000/1001' }
 }
 elseif ($fpsKey -eq '23.976') { $fpsKey = '24000/1001' }
@@ -254,9 +253,12 @@ elseif ($fpsKey -eq '59.94') { $fpsKey = '60000/1001' }
 if (-not $fpsMap.ContainsKey($fpsKey)) {
     $fpsVal = ConvertTo-Rational $fpsKey
     if ($fpsVal -le 0) { throw "Cannot read -Fps '$Fps'. Use auto, a number or a fraction such as 24000/1001." }
-    if (-not $NoLimits) { Write-Warning "$fpsKey fps is outside the Blu-ray 3D format (24000/1001, 24, 50 or 60000/1001)." }
     $fpsMap[$fpsKey] = @{ Val = $fpsVal; Mux = $fpsVal.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture) }
 }
+$fpsOk = if ($EyeHeight -eq 720) { @('50', '60000/1001') } else { @('24000/1001') }
+if (-not $NoLimits -and $fpsKey -notin $fpsOk) { Write-Warning "$fpsKey fps at $EyeHeight lines is outside the Blu-ray 3D format ($($fpsOk -join ' or ')); players may show no picture." }
+# 24 -> 24000/1001 and 60 -> 60000/1001: play every picture 0.1 % slower instead of dropping one in a thousand.
+$slow = [math]::Abs($srcFps / $fpsMap[$fpsKey].Val - 1.001) -lt 0.0002
 $fpsX264 = $fpsKey
 # Frame-sequential input carries two pictures per output frame.
 if ($layout.Layout -eq 'frames') { $n, $d = $fpsKey -split '/'; $fpsX264 = (2 * [double]$n).ToString([Globalization.CultureInfo]::InvariantCulture) + $(if ($d) { "/$d" }) }
@@ -285,7 +287,7 @@ switch ($layout.Layout) {
 if ($dar -ge $canvasW / $canvasH) { $fitW = $canvasW; $fitH = [math]::Min($canvasH, (Get-Even ($canvasW / $dar))) }
 else { $fitH = $canvasH; $fitW = [math]::Min($canvasW, (Get-Even ($canvasH * $dar))) }
 $fitFilter = "scale=${fitW}:${fitH}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,pad=${canvasW}:${canvasH}:(ow-iw)/2:(oh-ih)/2:black"
-$tail = "fps=$fpsX264,format=yuv420p"
+$tail = "$(if ($slow) { 'settb=AVTB,setpts=PTS*1001/1000,' })fps=$fpsX264,format=yuv420p"
 
 switch ($layout.Layout) {
     'sbs' {
@@ -309,7 +311,8 @@ Write-Host ("Format: {0}{1}, eye DAR {2:N3} -> fitted {3}x{4} in {5}x{6}, packed
 $audioKbps = 0
 $audioProbe = & $ffprobe -v error -select_streams a -show_entries stream=codec_name,profile,bit_rate -of json "$inputFull" | ConvertFrom-Json
 foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
-    if ($a.codec_name -in @('truehd', 'mlp') -or $a.profile -match 'DTS-HD') { $audioKbps += 6000 }
+    if ($slow) { $audioKbps += 640 }
+    elseif ($a.codec_name -in @('truehd', 'mlp') -or $a.profile -match 'DTS-HD') { $audioKbps += 6000 }
     elseif ($a.codec_name -match '^(ac3|eac3|dts|pcm)' -and $a.bit_rate -match '^[0-9]+$') { $audioKbps += [int]([double]$a.bit_rate / 1000) }
     elseif ($a.codec_name -match '^(dts|pcm)') { $audioKbps += 6000 }
     else { $audioKbps += 640 }
@@ -436,22 +439,35 @@ try {
     $mvcFwd = $mvcTemp -replace '\\', '/'
     $metaPath = Join-Path $temp 'remux.meta'
     $metaLines = @("MUXOPT --blu-ray $muxLimit")
+    # The preset writes every message itself; tsMuxeR would only replace them with other values.
+    $insert = if ($NoLimits) { ', insertSEI' } else { '' }
     # tsMuxeR numbers a combined AVC/MVC track's MVC part 1 and its AVC part 2.
-    $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux, insertSEI"
-    $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux, insertSEI"
+    $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux$insert"
+    $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux$insert"
     # Audio codecs a Blu-ray player accepts; anything else is converted to AC-3 at its maximum bitrate.
+    $audioFilter = "aresample=48000,$(if ($slow) { 'asetrate=47952,' })aresample=48000:async=1:first_pts=0"
     $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_TRUEHD|A_MLP|A_LPCM'
     foreach ($t in $tracks) {
         if ($t.Type -eq 'H.264') { continue }
         if ($t.Codec -match '^V_') { continue }
         $lang = if ($t.Lang) { ", lang=$($t.Lang)" } else { '' }
-        if ($t.Codec -match '^A_' -and $t.Codec -notmatch "^($bdAudio)") {
+        if ($t.Codec -match '^S_' -and $slow) {
+            # Copied with its times stretched like the picture.
+            $subs = Join-Path $temp "subs_$($t.Id).mks"
+            $ErrorActionPreference = 'Continue'
+            & $ffmpeg -v error -y -itsscale 1.001 -i $inputFull -map "0:$([int]$t.Id - 1)" -c copy $subs 2>&1 | Out-Host
+            $ErrorActionPreference = $prevEap
+            if (-not (Test-Path -LiteralPath $subs) -or (Get-Item -LiteralPath $subs).Length -eq 0) { $failed = $true; throw "Subtitle conversion failed for track $($t.Id). Files kept in $temp" }
+            $metaLines += "$($t.Codec), $($subs -replace '\\', '/'), track=1$lang"
+            continue
+        }
+        if ($t.Codec -match '^A_' -and ($slow -or $t.Codec -notmatch "^($bdAudio)")) {
             $ac3 = Join-Path $temp "audio_$($t.Id).ac3"
             $ErrorActionPreference = 'Continue'
-            & $ffmpeg -v error -y -i $inputFull -map "0:$([int]$t.Id - 1)" -c:a ac3 -b:a 640k -ac 6 $ac3 2>&1 | Out-Host
+            & $ffmpeg -v error -y -i $inputFull -map "0:$([int]$t.Id - 1)" -af $audioFilter -c:a ac3 -b:a 640k -ac 6 $ac3 2>&1 | Out-Host
             $ErrorActionPreference = $prevEap
             if (-not (Test-Path -LiteralPath $ac3) -or (Get-Item -LiteralPath $ac3).Length -eq 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
-            Write-Host "Converted audio track $($t.Id) ($($t.Codec)) to AC-3"
+            Write-Host "Converted audio track $($t.Id) ($($t.Codec)) to AC-3$(if ($slow) { ', 0.1 % slower to match the picture' })"
             $metaLines += "A_AC3, $($ac3 -replace '\\', '/')$lang"
             continue
         }
@@ -467,8 +483,7 @@ try {
     if ($muxExit -ne 0 -or -not (Test-Path -LiteralPath $finalIso)) { $failed = $true; throw "tsMuxeR failed. Files kept in $temp" }
     if (-not $NoLimits) {
         Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs')
-        $dependentRate = if ($DiscRate -gt 48000) { $DiscRate } else { 35000 }
-        try { $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $dependentRate) } catch { $failed = $true; throw }
+        try { $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $DiscRate) } catch { $failed = $true; throw }
         Write-Host ("Read rate held to {0} kb/s for both eyes together; {1:P1} of the packets sent earlier, by at most {2:N0} ms (start {3:N0} ms)" -f $DiscRate, ($pace.Moved / $pace.Packets), $pace.LargestShiftMs, $pace.StartShiftMs)
     }
     (Get-Content (Join-Path $temp 'encode.log') -ErrorAction SilentlyContinue) -match 'kb/s total' | Out-Host

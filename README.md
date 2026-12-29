@@ -137,13 +137,15 @@ By default everything stays safe for real discs and standard players. The encode
 | Setting | Preset value |
 | --- | --- |
 | Peak of both views together | 40000 kb/s, 20000 kbit buffer |
-| Structure | level 4.1, 4 slices per view, 3 B pictures, 4 references, a keyframe every second |
+| Structure | level 4.1, 6 slices per view, 3 B pictures, 3 references per view, a keyframe every second, offset metadata |
+
+These follow the public [BDA white paper 2.B, July 2011](https://web.archive.org/web/2012/http://www.blu-raydisc.com/assets/Downloadablefile/BD-ROM-AV-WhitePaper_110712.pdf), chapter 6 and Annex A. It allows three picture formats in 3D: **1920x1080 at 23.976, 1280x720 at 59.94 and 1280x720 at 50**. Exactly 24 fps is a 2D format, so the script plays 24 fps sources 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
 
 It is only a preset. Every option given explicitly overrides it, with a warning when the result leaves the Blu-ray 3D format. Without the preset nothing is limited.
 
 Only the total is limited. Each view gets what its content needs at that moment; `-Split even` or `-Split 60` fixes the shares instead.
 
-After muxing, the script holds video, audio and overhead of both views together to the 48 Mb/s a standard player reads (`-DiscRate` changes it). Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change.
+After muxing, the script holds video, audio and overhead of both views together to 48 Mb/s (`-DiscRate` changes it). The white paper allows up to 64 Mb/s for both together and 48 for each. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change.
 
 The tsMuxeR 4.0.0 release can leave more than the allowed 100 ms between two clock references in demanding scenes. `tools/tsmuxer-3d-clock.patch` fixes that; the script uses a patched build from `downloaded-tools\tsMuxeR-3d-clock` when there is one, and warns otherwise.
 
@@ -173,7 +175,7 @@ For implementation details and additional constraints, see [README-MVC.md](READM
 - `x264.c`: small extensions to the original CLI option parsing and encode dispatch.
 - `mvc/`: MVC input coordination, output NAL handling, and related glue.
 - `encoder/`, `common/`, and `x264.h`: targeted extensions for reconstructed-view references, MVC bitstream signaling, and prediction.
-- `tools/check-bd3d.py`: checks a finished ISO (read rate, late pictures, clock gaps) or raw MVC stream (NAL order, slices).
+- `tools/check-bd3d.py`: checks a finished ISO (read rate, late pictures, clock gaps) or raw MVC stream, and the picture structure against the white paper.
 
 Contributions are welcome, particularly around independent conformance testing, reference-picture-list correctness, performance profiling, wider stock-x264 regression coverage, and real-player compatibility. Please include a reproducible test case and note whether a change affects 2D encoding, MVC encoding, or both. No upstream acceptance or certification is implied.
 

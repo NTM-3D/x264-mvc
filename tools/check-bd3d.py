@@ -2,8 +2,8 @@
 """Check a Blu-ray 3D ISO (or a raw .mvc stream) made by encode-mvc.ps1.
 
 ISO: read rate of both views together, late pictures, clock reference gaps.
-Both: same valid timing and buffer data in the headers of both views.
-MVC: NAL order and four slices per view in every access unit.
+Both: the rules for the video streams in the BDA white paper 2.B, July 2011
+(chapter 6 and Annex A): picture format, headers, slices, GOPs, prohibited units.
 Exit code 1 if a limit is broken. Usage: check-bd3d.py file.iso [file.mvc ...]"""
 import sys,collections,re
 SEC=2048;AU=6144
@@ -36,13 +36,13 @@ def hrd(r):
     return {'rate':c[0][0],'buffer':c[0][1],'lengths':(r.u(5)+1,r.u(5)+1,r.u(5)+1,r.u(5))}
 
 def sps(nal):
-    """Fields of an SPS or subset SPS that a hardware decoder needs."""
+    """Fields of an SPS or subset SPS that the format limits."""
     r=Bits(nal[1:]); o={'profile':r.u(8)}; r.u(8); o['level']=r.u(8)
     r.ue();r.ue();r.ue();r.ue();r.u(1)
     if r.u(1): raise ValueError('scaling lists')
     r.ue()
     if r.ue()==0: r.ue()
-    r.ue();r.u(1); o['size']=(r.ue()+1,r.ue()+1)
+    o['refs']=r.ue();r.u(1); o['size']=(r.ue()+1,r.ue()+1)
     if not r.u(1): r.u(1)
     r.u(1)
     if r.u(1): r.ue();r.ue();r.ue();r.ue()
@@ -54,11 +54,16 @@ def sps(nal):
         if r.u(1): r.u(24)
     if r.u(1): r.ue();r.ue()
     if r.u(1): o['timing']=(r.u(32),r.u(32)); r.u(1)
-    if r.u(1): o['hrd']=hrd(r)
+    low=0
+    if r.u(1): o['hrd']=hrd(r); low=1
+    if r.u(1): hrd(r); low=1
+    if low: r.u(1)
+    r.u(1); o['dpb']=o['refs']
+    if r.u(1): r.u(1);r.ue();r.ue();r.ue();r.ue();r.ue(); o['dpb']=r.ue()
     return o
 
 def check_headers(base,dep):
-    """Both views must describe the same timing; a zero or missing one gives a black picture on hardware."""
+    """Both views must describe the same timing; A.3.1."""
     bad=[]
     def find(d,t): m=re.search(b'\0\0\1[%c%c%c]'%(t|0x20,t|0x40,t|0x60),d,re.S); return sps(d[m.end()-1:m.end()+400]) if m else None
     b,s=find(base,7),find(dep,15)
@@ -71,7 +76,105 @@ def check_headers(base,dep):
     if b.get('timing')!=s.get('timing'): bad.append('the views have different timing')
     if 'hrd' in b and 'hrd' in s and b['hrd']['lengths']!=s['hrd']['lengths']: bad.append('the views have different buffer field lengths')
     if b['size']!=s['size']: bad.append('the views have different sizes')
+    if b['level']!=s['level']: bad.append('the views have different levels')
+    if b['dpb']+s['dpb']>6 or s['dpb']>4: bad.append('more than 6 frames (4 in the second view) in the picture buffer')
+    t=b.get('timing') or (1,1); fps=t[1]/t[0]/2 if t[0] else 0
+    if not any(b['size'][0]==w and abs(fps-f)<.0005 for w,f in((120,24000/1001),(80,60000/1001),(80,50))):
+        bad.append('%d wide at %.3f fps is not a Blu-ray 3D picture format'%(b['size'][0]*16,fps))
     return bad
+
+def units(d):
+    """NAL units as (type, nal_ref_idc, offset of the header byte, end)."""
+    l=[m.end() for m in re.finditer(b'\0\0\1',d)]
+    return [(d[a]&31,d[a]>>5&3,a,b) for a,b in zip(l,l[1:]+[len(d)+3]) if a<len(d)]
+
+def pictures(d,l,start):
+    """Group units into pictures; each starts with a delimiter of type start."""
+    out=[]
+    for u in l:
+        if u[0]==start or not out: out.append([])
+        out[-1].append(u)
+    return out
+
+def slice_type(d,u):
+    r=Bits(d[u[2]+(4 if u[0]==20 else 1):][:24]); r.ue(); return r.ue()%5
+
+def check_structure(bd,base,dd,dep,fps,muxed):
+    """base and dep: units of each picture of the views, in the data bd and dd (Annex A.2 to A.4)."""
+    bad=set(); gop=0; named=None; longest=0
+    if len(base)!=len(dep): bad.add('the views have %d and %d pictures'%(len(base),len(dep)))
+    for b,s in zip(base,dep):
+        bt=[u[0] for u in b]; st=[u[0] for u in s]
+        if bt[0]!=9: bad.add('a picture does not start with a delimiter')
+        if muxed and st[0]!=24: bad.add('a picture of the second view does not start with its delimiter')
+        if {14,15,20}&set(bt): bad.add('prefix, subset header or extension units in the base view')
+        bs=[u for u in b if u[0] in(1,5)]; ss=[u for u in s if u[0]==20]
+        if len(bs)<6 or len(ss)<6: bad.add('fewer than six slices in a view')
+        if not bs or not ss: continue
+        if {u[1] for u in bs}!={u[1] for u in ss}: bad.add('nal_ref_idc differs between the views')
+        if (slice_type(bd,bs[0])==1)!=(slice_type(dd,ss[0])==1): bad.add('B pictures differ between the views')
+        nested=set(); offsets=None; timing={}; want={}
+        for u in b:
+            if u[0]!=6: continue
+            n=re.sub(b'\0\0\3',b'\0\0',bd[u[2]:u[3]])
+            if n[1]==0: want[0]=int.from_bytes(n[3:3+n[2]],'big')<<8 # the header number differs in length
+            if n[1]==1: want[1]=n[3:3+n[2]]
+        for u in s:
+            if u[0]!=6: continue
+            n=re.sub(b'\0\0\3',b'\0\0',dd[u[2]:u[3]])
+            if n[1]!=37: bad.add('a message of the second view is not nested'); continue
+            q=Bits(n[3:]+bytes(8))
+            if q.u(1):
+                for _ in range(q.ue()+1): q.u(10)
+                q.u(3)
+            elif not q.u(1):
+                for _ in range(q.ue()+1): q.u(10)
+            c=n[3+(q.p+7)//8:]; nested.add(c[0])
+            if c[0]<2: timing[c[0]]=c[2:2+c[1]]
+            if c[0]==0: timing[0]=int.from_bytes(timing[0],'big')&((1<<(8*c[1]-3))-1)
+            k=n.find(b'OFMD')
+            if k>0: offsets=(n[k+4]&15,n[k+11],muxed and ts(n[k+5:k+10]))
+        if want.get(1)!=timing.get(1): bad.add('picture timing differs between the views')
+        if (0 in want)!=(0 in timing): bad.add('buffering period in one view only')
+        elif 0 in want:
+            x,y=(re.sub('10*$','',bin(v)[2:]) for v in(want[0]>>8,timing[0]))
+            if x[1:].lstrip('0')!=y.lstrip('0'): bad.add('buffering period differs between the views')
+        if (7 in bt)!=(15 in st): bad.add('headers are not in the same pictures of both views')
+        if 7 in bt:
+            if named is not None and named!=gop: bad.add('offset metadata names %d frames, the GOP has %d'%(named,gop))
+            longest=max(longest,gop); gop=0; named=offsets and offsets[1]
+            if bt.count(7)!=1 or st.count(15)!=1: bad.add('more than one sequence header in a GOP')
+            if offsets is None: bad.add('no offset metadata at the start of a GOP')
+            elif offsets[0]!={24:1,60:7,50:6}.get(round(fps)): bad.add('offset metadata has the wrong frame rate')
+        gop+=1
+    longest=max(longest,gop)
+    if named is not None and named!=gop: bad.add('offset metadata names %d frames, the last GOP has %d'%(named,gop))
+    if longest>round(fps): bad.add('a GOP of %d frames'%longest)
+    print('  structure: %d pictures per view, longest GOP %d'%(len(base),longest))
+    return sorted(bad)
+
+def stream(packets,pid):
+    """Elementary stream of a PID, and whether only the packets with offset metadata have priority (A.6)."""
+    out=bytearray(); prio=[]
+    for _,p,b in packets:
+        if p!=pid or not b[7]&0x10: continue
+        q=b[4:]; high=q[1]>>5&1; q=q[4+(q[4]+1 if q[3]&0x20 else 0):]
+        if b[5]&0x40: q=q[9+q[8]:]
+        if q: prio.append((len(out),len(out)+len(q),high)); out+=q
+    d=bytes(out); ok=True; want=[]
+    if pid==0x1012:
+        l=units(d); want=[(u[2]-3,u[3]) for u in l if u[0]==6 and b'OFMD' in d[u[2]:u[3]]]
+    high=[(a,b) for a,b,h in prio if h]
+    k=0
+    for a,b in high:
+        while k<len(want) and want[k][1]-3<=a: k+=1
+        if k>=len(want) or a<want[k][0]-1 or b>want[k][1]-3+1: ok=False
+    if sum(b-a for a,b in high)<sum(b-3-a for a,b in want): ok=False
+    return d,ok
+
+def rate(d):
+    m=re.search(b'\0\0\1[\x27\x47\x67]',d); t=sps(d[m.end()-1:m.end()+400]).get('timing') if m else None
+    return t[1]/t[0]/2 if t and t[0] else 0
 
 def first_data(packets,pid,limit=400000):
     out=bytearray()
@@ -92,6 +195,11 @@ def check_iso(path):
         clips[cur]+=g
     if not clips[0] or not clips[1]: return ['no 3D stream pair found']
     bad+=check_headers(first_data(clips[0],0x1011),first_data(clips[1],0x1012))
+    es=[]
+    for k,pid,start in((0,0x1011,9),(1,0x1012,24)):
+        d,ok=stream(clips[k],pid); es+=[d,pictures(d,units(d),start)]
+        if not ok: bad.append('transport priority of view %d does not match its offset metadata'%k)
+    bad+=check_structure(*es,rate(es[0]),True)
     times={}
     for k,l in clips.items():
         off=0;prev=None;times[k]=[]
@@ -108,8 +216,6 @@ def check_iso(path):
     for win in(1,.25):
         r=peak(allp,win); print('  both views, peak over %g s: %.1f Mb/s'%(win,r))
         if r>48.05: bad.append('read rate above 48 Mb/s over %g s'%win)
-    r=peak([t for t,_,_ in times[1]],.25)
-    if r>35.05: bad.append('second view above 35 Mb/s')
     for k,pid in((0,0x1011),(1,0x1012)):
         pcrs=[];aus=[];size=[]
         for t,p,b in times[k]:
@@ -137,19 +243,16 @@ def check_iso(path):
     return bad
 
 def check_mvc(path):
-    d=open(path,'rb').read(); aus=[]
-    for m in re.finditer(b'\0\0\1',d):
-        if m.end()>=len(d): break
-        t=d[m.end()]&31
-        if t==9 or not aus: aus.append([])
-        aus[-1].append(t)
-    bad=set()
-    for a in aus:
-        if a[0]!=9: bad.add('access unit does not start with a delimiter')
-        if sum(t in(1,5) for t in a)!=4 or a.count(20)!=4: bad.add('not four slices per view')
-        if 5 in a and [t for t in a if t in(7,8,15)]!=[7,8,15,8]: bad.add('parameter sets missing or out of order at IDR')
-    print('  %d access units'%len(aus))
-    return check_headers(d,d)+sorted(bad)
+    d=open(path,'rb').read(); base=[]; dep=[]; bad=set()
+    for a in pictures(d,units(d),9):
+        t=[u[0] for u in a]; b=[];s=[]; second=False
+        for u in a:
+            if u[0]==15: second=True
+            nested=u[0]==6 and d[u[2]+1]==37
+            (s if u[0]==20 or u[0]==15 or nested or (second and u[0]==8) else b).append(u)
+        base.append(b); dep.append(s)
+        if 5 in t and [x for x in t if x in(7,8,15)]!=[7,8,15,8]: bad.add('parameter sets missing or out of order at IDR')
+    return check_headers(d,d)+check_structure(d,base,d,dep,rate(d),False)+sorted(bad)
 
 if __name__=='__main__':
     fail=False
