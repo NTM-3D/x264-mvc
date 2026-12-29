@@ -485,7 +485,6 @@ static void mvc_bluray_preset( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, i
     double fps = (double)p->i_fps_num / p->i_fps_den;
     if( p->i_keyint_max < 0 )
         p->i_keyint_max = fps < 1 ? 1 : (int)(fps + .5);
-    /* The total always applies; limits given for one view are extra ceilings. */
     /* Annex A.4: no deblocking when both views together may exceed 48000 kb/s. */
     if( p->b_deblocking_filter == MVC_DEBLOCK_AUTO )
         p->b_deblocking_filter = o->combined_vbv_maxrate <= 48000;
@@ -541,7 +540,8 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     opt = &view_opt;
     if( opt->bluray3d )
     {
-        /* Set here because the plan of a second pass needs them too. */
+        /* The total always applies; limits given for one view are extra ceilings.
+         * Set here because the plan of a second pass needs them too. */
         if( !view_opt.combined_vbv_maxrate ) view_opt.combined_vbv_maxrate = opt->bluray3d == 2 ? 60000 : 40000;
         if( !view_opt.combined_vbv_bufsize ) view_opt.combined_vbv_bufsize = 20000;
     }
