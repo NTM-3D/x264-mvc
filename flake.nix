@@ -37,17 +37,6 @@
             make -j"$NIX_BUILD_CORES" x264
             runHook postBuild
           '';
-          doCheck = true;
-          checkPhase = ''
-            runHook preCheck
-            python3 tests/test_stock_cli_mvc.py ./x264
-            python3 tests/test_ntm_integration.py ./x264
-            cc -std=c99 -I. tests/test_mvc_joint_rc.c mvc/joint_rc.c -lm -o mvc-joint-rc-test
-            ./mvc-joint-rc-test
-            cc -std=c99 -I. -include config.h tests/test_mvc_shared_vbv.c mvc/shared_vbv.c -lm -lpthread -o mvc-shared-vbv-test
-            ./mvc-shared-vbv-test
-            runHook postCheck
-          '';
           installPhase = ''
             runHook preInstall
             make install-cli

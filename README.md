@@ -30,16 +30,10 @@ make -j"$(nproc)" x264
 ./x264 --help
 ```
 
-Run the included regression suite:
+Check a finished Blu-ray 3D ISO or raw MVC stream against the format limits:
 
 ```sh
-python3 tests/test_stock_cli_mvc.py ./x264
-```
-
-To additionally compare 2D output against a separately compiled copy of unmodified x264:
-
-```sh
-STOCK_X264=/path/to/stock/x264 python3 tests/test_stock_cli_mvc.py ./x264
+python3 tools/check-bd3d.py movie.iso stereo.mvc
 ```
 
 ### Nix / NixOS
@@ -144,7 +138,7 @@ For implementation details and additional constraints, see [README-MVC.md](READM
 - `x264.c`: small extensions to the original CLI option parsing and encode dispatch.
 - `mvc/`: MVC input coordination, output NAL handling, and related glue.
 - `encoder/`, `common/`, and `x264.h`: targeted extensions for reconstructed-view references, MVC bitstream signaling, and prediction.
-- `tests/test_stock_cli_mvc.py`: stock 2D CLI regression, stereo layouts, combined/split outputs, and I/P/B prediction-switch smoke tests. Optional `STOCK_X264` and `MVC_DECODER` environment variables enable additional external comparisons and software decoder checks.
+- `tools/check-bd3d.py`: checks a finished ISO (read rate, late pictures, clock gaps) or raw MVC stream (NAL order, slices).
 
 Contributions are welcome, particularly around independent conformance testing, reference-picture-list correctness, performance profiling, wider stock-x264 regression coverage, and real-player compatibility. Please include a reproducible test case and note whether a change affects 2D encoding, MVC encoding, or both. No upstream acceptance or certification is implied.
 

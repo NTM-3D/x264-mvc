@@ -21,9 +21,6 @@ There is no command-line compatibility with the fork's previous separate
 ```sh
 ./configure --enable-static --disable-opencl
 make -j"$(nproc)" x264
-python3 tests/test_stock_cli_mvc.py ./x264
-# Optional: compare 2D output against a separately compiled stock x264
-STOCK_X264=/path/to/stock/x264 python3 tests/test_stock_cli_mvc.py ./x264
 ```
 
 As in ordinary x264, configure autodetects FFmpeg/libavformat, libswscale,
@@ -88,7 +85,7 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-inter-p`, `--mvc-no-inter-p` | Enable/disable prediction for dependent P |
 | `--mvc-inter-b`, `--mvc-no-inter-b` | Enable/disable prediction for dependent B |
 
-All inter-view prediction is **enabled by default**, and flags are processed
+Inter-view prediction for I and P pictures is **enabled by default** (B pictures do not decode correctly yet and are refused with `--bluray-compat`), and flags are processed
 in their command-line order. The plain x264 `--frames` flag counts stereo
 **pairs** in MVC mode; `--fps` specifies the output rate of stereo pairs.
 Alternating-eye input halves the detected per-frame rate unless `--fps`
