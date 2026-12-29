@@ -13,7 +13,7 @@ The goal is a maintainable, upstream-friendly extension rather than a separate M
 
 - **Stock x264 frontend:** existing 2D commands, presets, input modules, video filters, and output options remain available. A representative 2D regression vector was byte-identical to unmodified x264; this is **not** a claim that every option combination has been exhaustively checked.
 - **Stereoscopic encoding:** one AVC-compatible base view and one MVC dependent view, encoded using x264's existing prediction and coding machinery.
-- **Inter-view prediction:** uses the reconstructed base view as a dependent-view reference for I/IDR, P, and B pictures. Each picture type can be enabled or disabled independently; all are enabled by default.
+- **Inter-view prediction:** uses the reconstructed base view as a dependent-view reference for I/IDR, P, and B pictures. Each picture type can be enabled or disabled independently; I and P are enabled by default.
 - **Stereo input layouts:** side-by-side, top/bottom, alternating frames, or two separate source files.
 - **Elementary stream output:** a combined Annex B MVC stream or separate base-view `.264` and dependent-view `.mvc` streams.
 - **Platform support:** the fork carries a Nix flake for x86-64 and AArch64 Linux; other platforms use x264's normal build system subject to platform testing.
@@ -94,7 +94,7 @@ For alternating-frame input, the inferred output frame rate is half the input ra
 
 ### Inter-view prediction controls
 
-All inter-view prediction modes are enabled by default. Disable a particular picture type without affecting the others:
+Inter-view prediction is enabled by default for I and P pictures; `--mvc-inter-b` adds B pictures. Disable a particular picture type without affecting the others:
 
 ```sh
 # Disable only inter-view prediction on dependent I/IDR pictures
@@ -116,9 +116,31 @@ Flags are applied in command-line order.
 | `--mvc-inter` / `--mvc-no-inter` | Enable / disable inter-view prediction for all picture types |
 | `--mvc-inter-i` / `--mvc-no-inter-i` | Enable / disable inter-view prediction for dependent I/IDR pictures |
 | `--mvc-inter-p` / `--mvc-no-inter-p` | Enable / disable inter-view prediction for dependent P pictures |
-| `--mvc-inter-b` / `--mvc-no-inter-b` | Enable / disable inter-view prediction for dependent B pictures |
+| `--mvc-inter-b` / `--mvc-no-inter-b` | Enable / disable inter-view prediction for dependent B pictures (default: off) |
+| `--mvc-combined-bitrate KBPS` | Average bitrate target for both views together |
+| `--mvc-combined-vbv-maxrate KBPS` / `--mvc-combined-vbv-bufsize KBIT` | Peak rate and buffer for both views together, split 60/40 |
 
 For additional encoder options, run `x264 --fullhelp`. The normal 2D x264 options are not replaced by a custom frontend.
+
+## Blu-ray 3D
+
+`encode-mvc.ps1` turns a side-by-side or top/bottom file into a Blu-ray 3D ISO (needs ffmpeg and tsMuxeR 4.0.0):
+
+```powershell
+.\encode-mvc.ps1 movie.full_tab.mkv -OutDir out
+python tools\check-bd3d.py out\movie.full_tab.iso
+```
+
+With `--bluray-compat` the encoder refuses settings outside the format and exits with an error if a buffer limit is broken:
+
+| Limit | Value |
+| --- | --- |
+| Both views together | 48000 kb/s |
+| Base view / dependent view | 40000 / 35000 kb/s, 30000 kbit buffer each |
+| Pictures | 1920x1080 at 23.976/24, 1280x720 at 23.976/24/50/59.94 |
+| Structure | 4 slices per view, level 4.1, keyframe at least once a second |
+
+The script also caps the clip of each view at 24 Mb/s, so video, audio and overhead of both views together cannot pass the 48 Mb/s read rate of a player at any moment. It lowers the video peak when large audio tracks need the room.
 
 ## Current limitations
 
@@ -127,7 +149,7 @@ For additional encoder options, run `x264 --fullhelp`. The normal 2D x264 option
 - MVC output is **raw Annex B** only; disc structures, transport-stream multiplexing, and Blu-ray 3D authoring are outside this program's scope.
 - To keep eye GOPs synchronized, MVC mode disables adaptive B-frame placement, scenecut insertion, and open GOP. The normal 2D path is not subject to these MVC restrictions.
 - Inter-view references currently require slice-based threading and can change encode throughput. Per-view decoded-picture-buffer limits also apply.
-- MVC two-pass rate control, `--qpfile`, pulldown, VFR, interlaced encoding, and timecode output are not currently supported in MVC mode.
+- `--qpfile`, pulldown, VFR, interlaced encoding, and timecode output are not currently supported in MVC mode.
 - Dependent-view I/IDR pictures using inter-view prediction are coded through MVC P-slice syntax with a reconstructed base-view reference. **Compatibility with consumer hardware remains unverified.**
 - Software decoding tests and a small number of bit-identical 2D comparisons do not establish comprehensive H.264/MVC conformance or 100% CLI equivalence across every build and option combination.
 

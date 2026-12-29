@@ -64,7 +64,7 @@ x264 --mvc --mvc-layout frames -o stereo.264 alternating.y4m
 x264 --mvc --mvc-layout separate --mvc-right right.y4m \
     --preset medium --crf 21 -o stereo.264 left.y4m
 
-# Disable MVC I/IDR prediction without disabling P and B
+# Disable MVC I/IDR prediction without disabling P
 x264 --mvc --mvc-no-inter-i -o stereo.264 stereo_sbs.y4m
 
 # Turn all inter-view prediction off, then enable only P-pictures
@@ -85,7 +85,7 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-inter-p`, `--mvc-no-inter-p` | Enable/disable prediction for dependent P |
 | `--mvc-inter-b`, `--mvc-no-inter-b` | Enable/disable prediction for dependent B |
 
-Inter-view prediction for I and P pictures is **enabled by default** (B pictures do not decode correctly yet and are refused with `--bluray-compat`), and flags are processed
+Inter-view prediction for I and P pictures is **enabled by default**; B pictures are optional (`--mvc-inter-b`). Flags are processed
 in their command-line order. The plain x264 `--frames` flag counts stereo
 **pairs** in MVC mode; `--fps` specifies the output rate of stereo pairs.
 Alternating-eye input halves the detected per-frame rate unless `--fps`
@@ -105,7 +105,7 @@ is explicitly supplied. Standard `--seek` counts pairs when MVC is active.
   ready for the dependent encoder, potentially lowering overall throughput.
 * `--qpfile`, pulldown, timecode output, VFR, and interlaced encoding are not
   supported in MVC mode. Ordinary 2D modes keep stock support. MVC two-pass
-  mode is not yet implemented safely; independent eye stats would be needed.
+  mode keeps separate statistics for each eye.
 * A dependent view I/IDR that uses inter-view prediction is coded as an MVC
   P-slice, referencing the already reconstructed base picture. Consumer
   hardware acceptance of that mode remains **unverified**.
