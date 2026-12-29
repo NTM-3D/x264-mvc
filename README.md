@@ -208,6 +208,7 @@ For players that can do more, or files that never go on a disc:
 | `-HighFps 720p\|drop\|blend` | What to do with a source of more than 24 fps, see below; without it the script asks |
 | `-Output iso\|mvc`, `-OutDir`, `-Name` | What to write and where |
 | `-NoLimits`, `-X264Args` | Leave the Blu-ray 3D limits; extra encoder options |
+| `-X264`, `-FfmpegDir`, `-TsMuxer`, `-KeepTemp` | Use these tools instead of the ones found or downloaded; keep the temporary files |
 
 `Get-Help .\encode-mvc.ps1 -Detailed` describes all of them.
 
