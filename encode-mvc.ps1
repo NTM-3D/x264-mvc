@@ -221,6 +221,11 @@ $sar = 1.0
 if (-not $IgnoreSar -and $vs.sample_aspect_ratio -and $vs.sample_aspect_ratio -match '^(\d+):(\d+)$' -and [int]$matches[1] -gt 0 -and [int]$matches[2] -gt 0) {
     $sar = [double]$matches[1] / [double]$matches[2]
 }
+# On full-size stacked video, 1:2 (top/bottom) or 2:1 (side by side) only describes the stacking, not the pixels.
+if ($layout.Full -and (($layout.Layout -eq 'tb' -and $sar -eq 0.5) -or ($layout.Layout -eq 'sbs' -and $sar -eq 2))) {
+    Write-Host "Ignoring the $($vs.sample_aspect_ratio) pixel aspect flag: it describes the full-size 3D stacking."
+    $sar = 1.0
+}
 $srcFps = ConvertTo-Rational $vs.avg_frame_rate
 if ($srcFps -le 0) { $srcFps = ConvertTo-Rational $vs.r_frame_rate }
 $duration = 0.0
