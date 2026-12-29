@@ -1,4 +1,7 @@
-# x264 MVC — TEST8: stock CLI integration (EXPERIMENTAL)
+# x264 MVC: encoder notes (experimental)
+
+This file is about the encoder only. For the script that makes Blu-ray 3D discs, and for
+examples of both, see [README.md](README.md).
 
 This fork adds opt-in two-view H.264 MVC encoding to the **normal x264 command
 line program**, not a custom executable. The default x264 encoder CLI and its
@@ -21,9 +24,6 @@ There is no command-line compatibility with the fork's previous separate
 ```sh
 ./configure --enable-static --disable-opencl
 make -j"$(nproc)" x264
-python3 tests/test_stock_cli_mvc.py ./x264
-# Optional: compare 2D output against a separately compiled stock x264
-STOCK_X264=/path/to/stock/x264 python3 tests/test_stock_cli_mvc.py ./x264
 ```
 
 As in ordinary x264, configure autodetects FFmpeg/libavformat, libswscale,
@@ -67,7 +67,7 @@ x264 --mvc --mvc-layout frames -o stereo.264 alternating.y4m
 x264 --mvc --mvc-layout separate --mvc-right right.y4m \
     --preset medium --crf 21 -o stereo.264 left.y4m
 
-# Disable MVC I/IDR prediction without disabling P and B
+# Disable MVC I/IDR prediction without disabling P
 x264 --mvc --mvc-no-inter-i -o stereo.264 stereo_sbs.y4m
 
 # Turn all inter-view prediction off, then enable only P-pictures
@@ -87,13 +87,17 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-inter-i`, `--mvc-no-inter-i` | Enable/disable inter-view prediction for dependent I/IDR |
 | `--mvc-inter-p`, `--mvc-no-inter-p` | Enable/disable prediction for dependent P |
 | `--mvc-inter-b`, `--mvc-no-inter-b` | Enable/disable prediction for dependent B |
-| `--mvc-combined-bitrate`, `--mvc-combined-vbv-maxrate`, `--mvc-combined-vbv-bufsize` | Combined targets for both views (stock `--bitrate`, `--vbv-maxrate`, `--vbv-bufsize` mean the same) |
-| `--mvc-dependent-bitrate`, `--mvc-dependent-vbv-maxrate`, `--mvc-dependent-vbv-bufsize` | Independent dependent-view rate control; stock rate options then apply to the base view only. Cannot be mixed with the combined options |
-| `--mvc-dependent-crf-offset` | CRF offset of the dependent view under combined rate control |
-| `--mvc-view-vbv-maxrate`, `--mvc-view-vbv-bufsize` | Upper limits for each view's VBV when combined rate control divides the budget (e.g. Blu-ray per-view limits) |
-| `--mvc-rc-trace FILE` | Per-access-unit rate-control CSV |
+| `--mvc-bluray3d` | Preset for Blu-ray 3D discs read at 48 Mb/s |
+| `--mvc-bluray3d-max` | Preset with the most the Blu-ray 3D format allows (64 Mb/s) |
+| `--mvc-combined-bitrate KBPS` | Average bitrate for both views together |
+| `--mvc-combined-vbv-maxrate KBPS`, `--mvc-combined-vbv-bufsize KBIT` | Peak and buffer for both views together |
+| `--mvc-split auto\|even\|1-99` | How the views share them (default `auto`: by need) |
+| `--mvc-dependent-bitrate`, `--mvc-dependent-vbv-maxrate`, `--mvc-dependent-vbv-bufsize` | Separate values for the dependent view |
+| `--mvc-no-joint-ratecontrol` | Keep the separate target rates of the views in the second pass |
+| `--mvc-rc-trace FILE` | Write the size of every picture pair and the buffer fill as CSV |
+| `--mvc-serial` | Code the views in turn instead of at the same time (diagnostics) |
 
-All inter-view prediction is **enabled by default**, and flags are processed
+Inter-view prediction for I and P pictures is **enabled by default**; B pictures are optional (`--mvc-inter-b`). Flags are processed
 in their command-line order. The plain x264 `--frames` flag counts stereo
 **pairs** in MVC mode; `--fps` specifies the output rate of stereo pairs.
 Alternating-eye input halves the detected per-frame rate unless `--fps`
@@ -108,17 +112,29 @@ is explicitly supplied. Standard `--seek` counts pairs when MVC is active.
 * Both eyes share an enforced, deterministic GOP structure. Adaptive B-frame
   placement, scenecut insertion, and open GOP are disabled **only in MVC mode**
   to prevent drift between the two separately optimized x264 encoders.
-* The MVC joint DPB limit is eight pictures per view. With inter-view
-  prediction, slice threading is used to keep reconstructed base references
-  ready for the dependent encoder, potentially lowering overall throughput.
+* Threads work on the slices of a picture, not on several pictures of a view.
 * `--qpfile`, pulldown, timecode output, VFR, and interlaced encoding are not
   supported in MVC mode. Ordinary 2D modes keep stock support. MVC two-pass
-  supports `--pass 1` and `--pass 2` with per-view statistics files.
+  mode keeps separate statistics for each eye.
 * A dependent view I/IDR that uses inter-view prediction is coded as an MVC
-  P-slice, referencing the already reconstructed base picture. Consumer
-  hardware acceptance of that mode remains **unverified**.
+  P-slice, referencing the already reconstructed base picture. It plays on a
+  Sony UBP-X700 and a PlayStation 3; other players are untested.
 * Do not interpret byte-for-byte matching on the included 2D regression
   vectors as exhaustive testing of all upstream command-line combinations.
+
+## How the two views are coded
+
+Each view has its own x264 encoder. Picture *n* of the dependent view is coded
+while the base view codes picture *n+1* (`mvc_step()` in `mvc/cli.c`). The
+reconstruction, the stream and the bits spent change hands only between these
+steps.
+
+With a combined peak, both views draw on one buffer (`mvc/shared_rc.h`). When a
+base picture starts, the dependent picture before it is still being coded, so
+its planned size is used; the real size is settled when both are done. The base
+view also keeps room for that picture turning out larger than planned. Where the
+peak is not reached, none of this affects a decision and the output is the same
+as with `--mvc-serial` or with fixed shares.
 
 ## Engineering and licensing
 
@@ -133,5 +149,5 @@ is GPL-2.0-or-later. Source licenses do not grant AVC/MVC patent rights.
 Release validation: native scalar GCC build, independent edge264-mvc software
 decode of test clips, stock x264 2D byte-comparison on representative test
 vectors, and a targeted AddressSanitizer check of independent right-eye input.
-These do not establish full MVC conformance, hardware Blu-ray 3D playback, or
-NixOS/NASM build success. **TEST / EXPERIMENTAL build; not production-certified.**
+A disc made with the script has been played on a PlayStation 3. This does not
+establish full MVC conformance, playback on every player, or NixOS build success.

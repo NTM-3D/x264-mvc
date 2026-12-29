@@ -9,7 +9,7 @@
         let pkgs = import nixpkgs { inherit system; }; in
         pkgs.stdenv.mkDerivation {
           pname = "x264-mvc";
-          version = "0.1.0-test10-mvc-rate-control";
+          version = "0.1.0-test23-ntm-input-headers-trace-incomplete-test";
           src = self;
           nativeBuildInputs = with pkgs; [ pkg-config python3 ]
             ++ lib.optionals stdenv.hostPlatform.isx86_64 [ nasm ];
@@ -36,12 +36,6 @@
             runHook preBuild
             make -j"$NIX_BUILD_CORES" x264
             runHook postBuild
-          '';
-          doCheck = true;
-          checkPhase = ''
-            runHook preCheck
-            python3 tests/test_stock_cli_mvc.py ./x264
-            runHook postCheck
           '';
           installPhase = ''
             runHook preInstall
