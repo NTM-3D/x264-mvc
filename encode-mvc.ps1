@@ -3,11 +3,11 @@
   Encode a 3D video (SBS/TAB) to Blu-ray 3D (H.264 MVC) using x264-mvc, ffmpeg and tsMuxeR.
 
 .DESCRIPTION
-  The 3D layout is read from the input file name (same markers as NTM-3D/mpv-android):
+  The 3D layout is read from the input file name (the markers of NTM-3D/mpv-android, and those with TB):
     Half SBS: hsbs, half-sbs, half_sbs, sbs-half, sbs_half, half_2x1
-    Half TAB: htab, half-tab, half_tab, tab-half, tab_half, half_1x2, half-ou, half_ou, half-overunder
+    Half TAB: htab, htb, half-tab, half_tab, tab-half, tab_half, half-tb, half_tb, tb-half, tb_half, half_1x2, half-ou, half_ou, half-overunder
     Full SBS: fsbs, full-sbs, full_sbs, sbs-full, sbs_full, 2x1, full_2x1
-    Full TAB: ftab, full-tab, full_tab, tab-full, tab_full, 1x2, full_1x2, full-ou, full_ou, full-overunder
+    Full TAB: ftab, ftb, full-tab, full_tab, tab-full, tab_full, full-tb, full_tb, tb-full, tb_full, 1x2, full_1x2, full-ou, full_ou, full-overunder
     Generic : 3d, sbs -> Half SBS;  tab, ou, overunder, over-under, over_under, topbottom, top-bottom, top_bottom, tb -> Half TAB
   Any aspect ratio is supported: each eye is scaled to fit the Blu-ray eye frame (1920x1080 or
   1280x720) with the correct display aspect ratio and padded with black bars.
@@ -95,9 +95,9 @@ function Resolve-Format([string]$text) {
     $t = $text.ToLower()
     $has = { param($p) $t -match "(?<![a-z0-9])($p)(?![a-z0-9])" }
     if (& $has 'hsbs|half[-_]sbs|sbs[-_]half|half[-_]2x1') { return @{ Layout = 'sbs'; Full = $false } }
-    if (& $has 'htab|half[-_]tab|tab[-_]half|half[-_]1x2|half[-_]ou|half[-_]overunder') { return @{ Layout = 'tb'; Full = $false } }
+    if (& $has 'htab|htb|half[-_]tab|tab[-_]half|half[-_]tb|tb[-_]half|half[-_]1x2|half[-_]ou|half[-_]overunder') { return @{ Layout = 'tb'; Full = $false } }
     if (& $has 'fsbs|full[-_]sbs|sbs[-_]full|full[-_]2x1|2x1') { return @{ Layout = 'sbs'; Full = $true } }
-    if (& $has 'ftab|full[-_]tab|tab[-_]full|full[-_]1x2|full[-_]ou|full[-_]overunder|1x2') { return @{ Layout = 'tb'; Full = $true } }
+    if (& $has 'ftab|ftb|full[-_]tab|tab[-_]full|full[-_]tb|tb[-_]full|full[-_]1x2|full[-_]ou|full[-_]overunder|1x2') { return @{ Layout = 'tb'; Full = $true } }
     if (& $has 'tab|ou|overunder|over[-_]under|topbottom|top[-_]bottom|tb') { return @{ Layout = 'tb'; Full = $false } }
     if (& $has 'sbs|3d') { return @{ Layout = 'sbs'; Full = $false } }
     return $null

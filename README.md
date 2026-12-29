@@ -203,7 +203,7 @@ For players that can do more, or files that never go on a disc:
 | `-DiscRate` | Read rate of everything together in kb/s; replaces that of the target |
 | `-Split auto\|even\|1-99` | How the eyes share the peak |
 | `-Crf`, `-TargetBitrate`, `-TwoPass`, `-Preset` | Quality or average bitrate, as in x264 |
-| `-Format`, `-IgnoreSar` | 3D layout, when the file name does not tell; ignore the source's pixel aspect |
+| `-Format`, `-IgnoreSar` | 3D layout, when the file name does not tell (it knows `full_tb`, `half_tab`, `fsbs` and similar; a plain `tb`, `tab` or `sbs` means half); ignore the source's pixel aspect |
 | `-EyeHeight 1080\|720`, `-Fps` | Picture size per eye and frame rate |
 | `-HighFps 720p\|drop\|blend` | What to do with a source of more than 24 fps, see below; without it the script asks |
 | `-Output iso\|mvc`, `-OutDir`, `-Name` | What to write and where |
