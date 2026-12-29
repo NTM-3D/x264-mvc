@@ -20,6 +20,10 @@
   Output file name without extension (default: the input name).
 .PARAMETER MaxBitrate
   Video peak of both eyes in kb/s. By default a value that is safe for real discs; any value you give is used as is.
+.PARAMETER Split
+  How the eyes share the peak: auto (each gets what its content needs), even, or a fixed percentage for the base view.
+.PARAMETER DiscRate
+  Read rate in kb/s for everything together: both eyes, audio and overhead (default 48000, what a player must support).
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
@@ -37,9 +41,11 @@ param(
     [ValidateRange(64, 4320)][int]$EyeHeight = 1080,
     [string]$Fps = 'auto',
     [double]$Crf = 18,
-    [int]$MaxBitrate = 36000,
+    [int]$MaxBitrate = 40000,
     [int]$BufSize = 20000,
     [int]$TargetBitrate = 0,
+    [string]$Split = 'auto',
+    [int]$DiscRate = 48000,
     [string]$Preset = 'slower',
     [string]$X264 = '',
     [string]$FfmpegDir = '',
@@ -55,7 +61,7 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24|24000/1001|...] [-Crf n] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Preset name] [-Name file]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24|24000/1001|...] [-Crf n] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB.mp4) unless -Format is given.'
     exit
@@ -196,6 +202,11 @@ if (-not $ffmpeg -or -not $ffprobe) {
 }
 if ($Output -eq 'iso') {
     # Pinned: 2.20.0 leaves more than 0.1 s between clock references, which the transport stream rules forbid.
+    # A tsMuxeR built with tools/tsmuxer-3d-clock.patch writes the clock references of a 3D disc close enough together
+    # for any split of the read rate; the release leaves gaps above 100 ms in demanding scenes.
+    $clockMuxer = Join-Path $root 'downloaded-tools\tsMuxeR-3d-clock\tsMuxeR.exe'
+    if (-not $TsMuxer -and (Test-Path -LiteralPath $clockMuxer)) { $TsMuxer = $clockMuxer }
+    elseif (-not $TsMuxer) { Write-Warning 'Using the tsMuxeR release; clock references can be more than 100 ms apart. See tools/tsmuxer-3d-clock.patch.' }
     $tsmuxer = if ($TsMuxer) { $TsMuxer } else { Get-ReleaseTool 'teaching-droid/tsMuxer' 'windows-x64\.zip$' 'tsMuxeR.exe' 'v4.0.0' }
     if (-not (Test-Path -LiteralPath $tsmuxer)) { throw "tsMuxeR.exe not found at '$tsmuxer'." }
 }
@@ -288,10 +299,8 @@ switch ($layout.Layout) {
 Write-Host ("Input : {0}x{1} (SAR {2:N3}), {3:N3} fps" -f $srcW, $srcH, $sar, $srcFps)
 Write-Host ("Format: {0}{1}, eye DAR {2:N3} -> fitted {3}x{4} in {5}x{6}, packed {7}, {8} fps" -f $(if ($layout.Full) { 'full ' } else { 'half ' }), $layout.Layout, $dar, $fitW, $fitH, $canvasW, $canvasH, $res, $fpsX264)
 
-# Read rate: both views, audio and transport overhead together must stay within 48 Mb/s.
-# tsMuxeR's --maxbitrate limits each view's clip on its own, so each gets half: the sum cannot pass 48 Mb/s
-# at any moment. The larger view (60 % of the video) has to fit in its half together with the audio.
-$muxCap = 24000
+# Read rate: only the total counts, both views, audio and transport overhead together. tsMuxeR can cap each view's
+# clip on its own only, so each may use the whole rate there, and Bd3dPacer.cs then holds the sum of both.
 $audioKbps = 0
 $audioProbe = & $ffprobe -v error -select_streams a -show_entries stream=codec_name,profile,bit_rate -of json "$inputFull" | ConvertFrom-Json
 foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
@@ -301,9 +310,8 @@ foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
     else { $audioKbps += 640 }
 }
 $tsOverhead = 1.04
-$videoRoom = [int][math]::Floor(($muxCap - 400 - $audioKbps) / $tsOverhead / 0.6)
+$videoRoom = [int][math]::Floor(($DiscRate - 800 - $audioKbps) / $tsOverhead)
 $userPeak = $PSBoundParameters.ContainsKey('MaxBitrate')
-$muxLimit = "--maxbitrate=$muxCap"
 $presetArgs = "--mvc-bluray3d --level 4.1 --keyint $keyint"
 $rateArgs = ''
 if ($NoLimits) {
@@ -315,11 +323,14 @@ elseif (-not $userPeak -and $MaxBitrate -gt $videoRoom) {
     Write-Warning "Video peak set to $MaxBitrate kb/s to make room for audio; -MaxBitrate overrides this."
 }
 if (-not $NoLimits -or $userPeak) {
-    $rateArgs = "--mvc-combined-vbv-maxrate $MaxBitrate --mvc-combined-vbv-bufsize $BufSize"
+    $needed = [int][math]::Ceiling($MaxBitrate * $tsOverhead + $audioKbps + 800)
+    $rateArgs = "--mvc-split $Split --mvc-combined-vbv-maxrate $MaxBitrate --mvc-combined-vbv-bufsize $BufSize"
     if (-not $NoLimits -and $MaxBitrate -gt $videoRoom) {
-        $muxLimit = "--maxbitrate=$([int][math]::Ceiling(0.6 * $MaxBitrate * $tsOverhead + $audioKbps + 400))"
-        Write-Warning "A video peak of $MaxBitrate kb/s can pass the 48 Mb/s a standard player reads from a disc."
+        $DiscRate = $needed
+        Write-Warning "A video peak of $MaxBitrate kb/s needs a read rate of $needed kb/s; a standard player reads 48000 from a disc."
     }
+    # Each clip may use the whole rate; the pacer sets the final times, so this cap makes nothing late.
+    $muxLimit = if ($NoLimits) { '' } else { "--maxbitrate=$DiscRate" }
     Write-Host "Video peak $MaxBitrate kb/s, buffer $BufSize kbit, audio $audioKbps kb/s"
 }
 else { Write-Host 'No bitrate limits' }
@@ -449,9 +460,11 @@ try {
     $muxExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($muxExit -ne 0 -or -not (Test-Path -LiteralPath $finalIso)) { $failed = $true; throw "tsMuxeR failed. Files kept in $temp" }
-    if (($muxLog -join "`n") -match 'after (they are|it is) due|above the (limit|read rate)') {
-        if (-not $NoLimits -and -not $userPeak -and -not $X264Args) { $failed = $true; throw "tsMuxeR reports late data or a rate above the limit; do not use '$finalIso'. Files kept in $temp" }
-        Write-Warning 'tsMuxeR reports late data or a rate above the limit; a standard player may not keep up.'
+    if (-not $NoLimits) {
+        Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs')
+        $dependentRate = if ($DiscRate -gt 48000) { $DiscRate } else { 35000 }
+        try { $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $dependentRate) } catch { $failed = $true; throw }
+        Write-Host ("Read rate held to {0} kb/s for both eyes together; {1:P1} of the packets sent earlier, by at most {2:N0} ms (start {3:N0} ms)" -f $DiscRate, ($pace.Moved / $pace.Packets), $pace.LargestShiftMs, $pace.StartShiftMs)
     }
     (Get-Content (Join-Path $temp 'encode.log') -ErrorAction SilentlyContinue) -match 'kb/s total' | Out-Host
     Write-Host "Created $finalIso"

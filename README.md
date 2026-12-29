@@ -118,7 +118,8 @@ Flags are applied in command-line order.
 | `--mvc-inter-p` / `--mvc-no-inter-p` | Enable / disable inter-view prediction for dependent P pictures |
 | `--mvc-inter-b` / `--mvc-no-inter-b` | Enable / disable inter-view prediction for dependent B pictures (default: off) |
 | `--mvc-combined-bitrate KBPS` | Average bitrate target for both views together |
-| `--mvc-combined-vbv-maxrate KBPS` / `--mvc-combined-vbv-bufsize KBIT` | Peak rate and buffer for both views together, split 60/40 |
+| `--mvc-combined-vbv-maxrate KBPS` / `--mvc-combined-vbv-bufsize KBIT` | Peak rate and buffer for both views together |
+| `--mvc-split auto\|even\|1-99` | How the views share them: by need of the content (default), evenly, or a fixed percentage for the base view |
 
 For additional encoder options, run `x264 --fullhelp`. The normal 2D x264 options are not replaced by a custom frontend.
 
@@ -135,12 +136,16 @@ By default everything stays safe for real discs and standard players. The encode
 
 | Setting | Preset value |
 | --- | --- |
-| Peak of both views together | 36000 kb/s, 20000 kbit buffer |
+| Peak of both views together | 40000 kb/s, 20000 kbit buffer |
 | Structure | level 4.1, 4 slices per view, 3 B pictures, 4 references, a keyframe every second |
 
 It is only a preset. Every option given explicitly overrides it, with a warning when the result leaves the Blu-ray 3D format. Without the preset nothing is limited.
 
-The script also caps the clip of each view at 24 Mb/s, so that video, audio and overhead of both views together stay within the 48 Mb/s a standard player reads.
+Only the total is limited. Each view gets what its content needs at that moment; `-Split even` or `-Split 60` fixes the shares instead.
+
+After muxing, the script holds video, audio and overhead of both views together to the 48 Mb/s a standard player reads (`-DiscRate` changes it). Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change.
+
+The tsMuxeR 4.0.0 release can leave more than the allowed 100 ms between two clock references in demanding scenes. `tools/tsmuxer-3d-clock.patch` fixes that; the script uses a patched build from `downloaded-tools\tsMuxeR-3d-clock` when there is one, and warns otherwise.
 
 For players that can do more, or files that never go on a disc:
 

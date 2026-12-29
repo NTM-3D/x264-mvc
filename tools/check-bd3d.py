@@ -22,10 +22,11 @@ def ts(b): return ((b[0]>>1&7)<<30)|(b[1]<<22)|((b[2]>>1)<<15)|(b[3]<<7)|(b[4]>>
 
 def check_iso(path):
     pk=scan(path); bad=[]
-    clips={0:[],1:[]}
+    clips={0:[],1:[]}; cur=0
     for u in range(0,len(pk),32):
         g=pk[u:u+32]; pids={p for _,p,_ in g}
-        clips[1 if 0x1012 in pids and 0x1011 not in pids else 0]+=g
+        cur=0 if 0x1011 in pids or any(0x1100<=p<0x1fff for p in pids) else 1 if 0x1012 in pids else cur
+        clips[cur]+=g
     if not clips[0] or not clips[1]: return ['no 3D stream pair found']
     times={}
     for k,l in clips.items():
@@ -46,7 +47,7 @@ def check_iso(path):
     r=peak([t for t,_,_ in times[1]],.25)
     if r>35.05: bad.append('second view above 35 Mb/s')
     for k,pid in((0,0x1011),(1,0x1012)):
-        pcrs=[];aus=[]
+        pcrs=[];aus=[];size=[]
         for t,p,b in times[k]:
             b=b[4:]
             if b[3]&0x20 and b[4]>0 and b[5]&0x10:
@@ -54,12 +55,19 @@ def check_iso(path):
             if p!=pid: continue
             if b[1]&0x40:
                 q=b[4+(b[4]+1 if b[3]&0x20 else 0):]
-                if q[:3]==b'\0\0\1' and q[7]>>6: aus.append([ts(q[14:19] if q[7]>>6==3 else q[9:14])/90000,t])
-            if aus: aus[-1][1]=t
+                if q[:3]==b'\0\0\1' and q[7]>>6: aus.append([ts(q[14:19] if q[7]>>6==3 else q[9:14])/90000,t]); size.append([])
+            if aus: aus[-1][1]=t; size[-1].append(t)
         if not pcrs or not aus: bad.append('view %d has no clock or pictures'%k); continue
         ofs=pcrs[0][1]-pcrs[0][0]; late=sum(t+ofs>d for d,t in aus)
         gap=max((b[0]-a[0] for a,b in zip(pcrs,pcrs[1:])),default=0)*1000
-        print('  view %d: %d pictures, %d late, clock gap %.0f ms'%(k,len(aus),late,gap))
+        fill=top=0; gone=0; out=[(d-ofs,len(s)) for (d,_),s in zip(aus,size)]
+        for s in size:
+            for t in s:
+                while gone<len(out) and out[gone][0]<=t: fill-=out[gone][1]; gone+=1
+                fill+=1; top=max(top,fill)
+        top*=184*8/1e6
+        print('  view %d: %d pictures, %d late, clock gap %.0f ms, player buffer %.1f Mbit'%(k,len(aus),late,gap,top))
+        if top>30: bad.append('view %d needs more than the 30 Mbit player buffer'%k)
         if late: bad.append('view %d has late pictures'%k)
         if gap>100: bad.append('view %d clock gap above 100 ms'%k)
     return bad
