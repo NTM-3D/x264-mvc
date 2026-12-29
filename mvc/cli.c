@@ -87,15 +87,12 @@ static int mvc_open( mvc_view_t *view, const x264_param_t *source, unsigned mask
     p->i_bframe_adaptive = X264_B_ADAPT_NONE;
     p->i_scenecut_threshold = 0;
     /* With slice threading the slice count IS the thread count. Blu-ray wants
-     * four slices per picture; never let the CPU count decide this. */
+     * four slices per picture; the CPU count must not decide this. */
     int slices = p->i_slice_count > 0 ? p->i_slice_count : 4;
-    if( p->b_bluray_compat )
-        slices = 4;
-    p->i_threads = p->b_bluray_compat || p->i_slice_count > 0 ? slices : MVC_MIN( view_threads, slices );
+    p->i_threads = opt->bluray3d || p->b_bluray_compat || p->i_slice_count > 0 ? slices : MVC_MIN( view_threads, slices );
     p->i_slice_count = 0;
     if( dependent && mask ) p->analyse.i_weighted_pred = X264_WEIGHTP_NONE;
     if( p->b_interlaced || p->b_fake_interlaced ||
-        p->i_frame_reference > 8 || p->i_dpb_size > 8 ||
         x264_param_apply_profile( p, "high" ) )
         return -1;
     view->encoder = x264_encoder_open( p );
@@ -493,37 +490,46 @@ static int mvc_split( int *base, int *dep, int total )
     return -1;
 }
 
-/* Blu-ray 3D limits. --bluray-compat must never yield a stream outside them.
- * A player reads the disc at 48 Mb/s, both views, audio and overhead included,
- * and the clip of the second view at 35 Mb/s. */
-static int mvc_bluray_limits( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, int h )
+/* --mvc-bluray3d: fill in what the user left open. A player reads a disc at
+ * 48 Mb/s, both views, audio and overhead included, and the clip of the second
+ * view at 35 Mb/s. Explicit settings always win; they only get a warning. */
+static void mvc_bluray_preset( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, int h )
 {
     double fps = (double)p->i_fps_num / p->i_fps_den;
+    if( p->i_keyint_max < 0 )
+        p->i_keyint_max = fps < 1 ? 1 : (int)(fps + .5);
+    if( p->rc.i_vbv_max_bitrate <= 0 && p->rc.i_vbv_buffer_size <= 0 &&
+        !o->dependent_vbv_maxrate && !o->dependent_vbv_bufsize )
+    {
+        if( !o->combined_vbv_maxrate )
+            o->combined_vbv_maxrate = 36000;
+        if( !o->combined_vbv_bufsize )
+            o->combined_vbv_bufsize = 20000;
+    }
+    /* x264's own Blu-ray switch would silently cut these back. */
+    if( p->b_bluray_compat && (p->i_bframe > 3 || p->i_frame_reference > 6 || p->i_dpb_size > 6 ||
+        p->analyse.i_weighted_pred > X264_WEIGHTP_SIMPLE) )
+    {
+        p->b_bluray_compat = 0;
+        p->b_aud = 1;
+        p->i_nal_hrd = X264_NAL_HRD_VBR;
+    }
+
     int film = fabs( fps - 24 ) < .001 || fabs( fps - 24000./1001 ) < .001;
     int fast = fabs( fps - 50 ) < .001 || fabs( fps - 60000./1001 ) < .001;
-    if( !(w == 1920 && h == 1080 && film) && !(w == 1280 && h == 720 && (film || fast)) )
-    {
-        fprintf( stderr, "x264 MVC: Blu-ray 3D allows 1920x1080 at 23.976/24 and 1280x720 at 23.976/24/50/59.94, not %dx%d at %.3f\n", w, h, fps );
-        return -1;
-    }
-    if( !o->combined_vbv_maxrate )
-    {
-        o->combined_vbv_maxrate = 36000;
-        o->combined_vbv_bufsize = 30000;
-    }
-    if( o->combined_vbv_maxrate > 48000 || p->rc.i_vbv_max_bitrate > 40000 || p->rc.i_vbv_buffer_size > 30000 ||
-        o->dependent_vbv_maxrate > 35000 || o->dependent_vbv_bufsize > 30000 || o->combined_vbv_bufsize > 60000 )
-    {
-        fprintf( stderr, "x264 MVC: Blu-ray 3D peak is at most 48000 kb/s combined, 40000 for the base view, 35000 for the dependent view, 30000 kbit buffer per view\n" );
-        return -1;
-    }
-    if( p->i_level_idc <= 0 || p->i_level_idc > 41 )
-        p->i_level_idc = 41;
     int dpb = MVC_MIN( 6, 32768 / (((w+15)/16) * ((h+15)/16)) );
-    p->i_frame_reference = MVC_MIN( p->i_frame_reference, dpb );
-    p->i_dpb_size = MVC_MIN( p->i_dpb_size, dpb );
-    p->i_keyint_max = MVC_MIN( p->i_keyint_max, (int)(fps + .5) );
-    return 0;
+#define BD_WARN( cond, ... ) if( cond ) fprintf( stderr, "x264 MVC [warning]: outside the Blu-ray 3D format: " __VA_ARGS__ )
+    BD_WARN( !(w == 1920 && h == 1080 && film) && !(w == 1280 && h == 720 && (film || fast)),
+             "%dx%d at %.3f fps\n", w, h, fps );
+    BD_WARN( o->combined_vbv_maxrate > 48000 || p->rc.i_vbv_max_bitrate > 40000 || o->dependent_vbv_maxrate > 35000,
+             "peak above 48000 kb/s combined, 40000 base or 35000 dependent\n" );
+    BD_WARN( p->rc.i_vbv_buffer_size > 30000 || o->dependent_vbv_bufsize > 30000 || o->combined_vbv_bufsize > 60000,
+             "buffer above 30000 kbit per view\n" );
+    BD_WARN( p->i_level_idc > 41, "level above 4.1\n" );
+    BD_WARN( p->i_keyint_max > (int)(fps + .5), "more than one second between keyframes\n" );
+    BD_WARN( p->i_bframe > 3 || p->i_frame_reference > dpb || p->i_dpb_size > dpb, "too many B or reference pictures\n" );
+    BD_WARN( p->i_slice_count > 0 && p->i_slice_count != 4, "not four slices per view\n" );
+#undef BD_WARN
 }
 
 int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *opt,
@@ -614,9 +620,7 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
         settings.i_timebase_num = settings.i_fps_den;
         settings.i_timebase_den = settings.i_fps_num;
     }
-    if( opt->prediction_mask & 4 )
-        fprintf( stderr, "x264 MVC [warning]: B-picture inter-view prediction is known to decode incorrectly\n" );
-    if( settings.b_bluray_compat && mvc_bluray_limits( &settings, &view_opt, w, h ) ) goto done;
+    if( opt->bluray3d ) mvc_bluray_preset( &settings, &view_opt, w, h );
     /* Separate per-eye and aggregate buffers share the same nominal fps. */
     if( opt->combined_vbv_maxrate && settings.i_fps_num && settings.i_fps_den &&
         !param->rc.b_stat_write )
@@ -642,9 +646,8 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
         if( settings.rc.i_rc_method == X264_RC_ABR &&
             (base_rate > *rate || dep_rate > view_opt.dependent_vbv_maxrate) )
         {
-            fprintf( stderr, "x264 MVC: average bitrate (%d+%d kb/s) is above the per-view peak (%d+%d kb/s)\n",
+            fprintf( stderr, "x264 MVC [warning]: average bitrate (%d+%d kb/s) is above the per-view peak (%d+%d kb/s)\n",
                      base_rate, dep_rate, *rate, view_opt.dependent_vbv_maxrate );
-            goto done;
         }
         fprintf( stderr, "x264 MVC: peak %d+%d kb/s, buffer %d+%d kbit (base+dependent)\n",
                  *rate, view_opt.dependent_vbv_maxrate, *buf, view_opt.dependent_vbv_bufsize );
@@ -807,8 +810,9 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
         fprintf( stderr, "\n" );
         if( s->violations )
         {
-            fprintf( stderr, "x264 MVC [error]: %" PRId64 " buffer limit violations; the stream does not meet its limits\n", s->violations );
-            goto done;
+            fprintf( stderr, "x264 MVC [%s]: %" PRId64 " violations of the requested buffer; the stream does not meet its limits\n",
+                     opt->bluray3d ? "error" : "warning", s->violations );
+            if( opt->bluray3d ) goto done;
         }
     }
     fprintf( stderr, "x264 MVC: %" PRId64 " stereo pairs %s\n", written, stats_only ? "analyzed (no video written)" : "encoded" );

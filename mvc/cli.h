@@ -15,6 +15,7 @@ typedef struct {
     const char *dependent_filename;
     const char *output_filename;
     int user_fps;
+    int bluray3d; /* preset: safe Blu-ray 3D values for everything not set explicitly */
     int requested_frames;
     int serial_mode; /* Disables cross-view producer/consumer overlap, for diagnostics. */
     int pipeline_depth; /* Bounded in-flight jobs, 1..8 (default 3). */

@@ -987,6 +987,8 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "\n" );
     H0( "MVC stereo (opt-in; 2D options above remain unchanged):\n" );
     H0( "      --mvc                      Enable two-view MVC Annex-B encoding\n" );
+    H0( "      --mvc-bluray3d             Preset for Blu-ray 3D discs: MVC with peak 36000 kb/s, level 4.1, 4 slices,\n"
+        "                                 one keyframe per second. Any option given explicitly overrides it.\n" );
     H0( "      --mvc-layout <sbs|tb|frames|separate>   Stereo input arrangement (default sbs)\n" );
     H0( "      --mvc-right <path>         Second eye for --mvc-layout separate\n" );
     H0( "      --mvc-dependent <path>     Write dependent MVC NALs separately\n" );
@@ -1043,6 +1045,7 @@ typedef enum
     OPT_INPUT_RANGE,
     OPT_RANGE,
     OPT_MVC,
+    OPT_MVC_BLURAY3D,
     OPT_MVC_LAYOUT,
     OPT_MVC_RIGHT,
     OPT_MVC_DEPENDENT,
@@ -1070,6 +1073,7 @@ static char short_options[] = "8A:B:b:f:hI:i:m:o:p:q:r:t:Vvw";
 static struct option long_options[] =
 {
     { "mvc",                  no_argument,       NULL, OPT_MVC },
+    { "mvc-bluray3d",         no_argument,       NULL, OPT_MVC_BLURAY3D },
     { "mvc-layout",           required_argument, NULL, OPT_MVC_LAYOUT },
     { "mvc-right",            required_argument, NULL, OPT_MVC_RIGHT },
     { "mvc-dependent",        required_argument, NULL, OPT_MVC_DEPENDENT },
@@ -1494,6 +1498,8 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
             break;
         if( c == OPT_PRESET )
             preset = optarg;
+        if( c == OPT_MVC_BLURAY3D )
+            opt->mvc.bluray3d = 1;
         if( c == OPT_TUNE )
             tune = optarg;
         else if( c == '?' )
@@ -1505,6 +1511,21 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
 
     if( (preset || tune) && x264_param_default_preset( param, preset, tune ) < 0 )
         return -1;
+
+    if( opt->mvc.bluray3d )
+    {
+        /* A preset like the others: every option given explicitly overrides it. */
+        opt->mvc.enabled = 1;
+        param->b_bluray_compat = 1;
+        param->b_aud = 1;
+        param->i_level_idc = 41;
+        param->i_slice_count = 4;
+        param->i_bframe = 3;
+        param->i_frame_reference = 4;
+        param->analyse.i_weighted_pred = X264_MIN( param->analyse.i_weighted_pred, X264_WEIGHTP_SIMPLE );
+        param->i_keyint_max = -1; /* one second, once the frame rate is known */
+        b_user_ref = 1;
+    }
 
     x264_param_default( &defaults );
     cli_log_level = defaults.i_log_level;
@@ -1552,6 +1573,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 opt->i_seek = X264_MAX( atoi( optarg ), 0 );
                 break;
             case OPT_MVC:
+            case OPT_MVC_BLURAY3D:
                 opt->mvc.enabled = 1;
                 break;
             case OPT_MVC_LAYOUT:
@@ -1572,7 +1594,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 long value;
                 errno = 0;
                 value = strtol( optarg, &end, 10 );
-                FAIL_IF_ERROR( errno || !optarg[0] || *end || value < 1 || value > 1000000,
+                FAIL_IF_ERROR( errno || !optarg[0] || *end || value < 1 || value > 2000000,
                                "invalid positive MVC rate-control setting `%s'\n", optarg );
                 b_mvc_option = 1;
                 if( c == OPT_MVC_DEPENDENT_BITRATE ) opt->mvc.dependent_bitrate = value;
@@ -1598,7 +1620,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 long value;
                 errno=0;
                 value=strtol(optarg,&end,10);
-                FAIL_IF_ERROR( errno || !optarg[0] || *end || value<1 || value>1000000,
+                FAIL_IF_ERROR( errno || !optarg[0] || *end || value<1 || value>2000000,
                                "invalid combined MVC VBV parameter `%s'\n", optarg );
                 b_mvc_option=1;
                 if(c==OPT_MVC_COMBINED_BITRATE) opt->mvc.combined_bitrate=value;
