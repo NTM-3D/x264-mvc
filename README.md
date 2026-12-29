@@ -4,10 +4,17 @@
 
 x264-MVC is a fork of [x264](https://code.videolan.org/videolan/x264) that adds opt-in, two-view **Multiview Video Coding (MVC)** support. It retains x264's standard CLI, presets, rate control, motion estimation, SIMD optimizations, and other performance-critical encoding code. Without `--mvc`, the ordinary AVC/2D encoding path is used.
 
+The project has two parts, documented separately below:
+
+| Part | What it does | What it does not do |
+| --- | --- | --- |
+| [**The encoder**](#the-encoder-x264), `x264` | Encodes two views to an H.264/MVC stream: prediction between the views, shared rate control, the Blu-ray 3D presets | No sound, no subtitles, no scaling to the disc's picture size, no disc image |
+| [**The script**](#the-script-encode-mvcps1), `encode-mvc.ps1` (Windows, PowerShell 7) | Turns a 3D video file into a Blu-ray 3D ISO: detects the 3D layout, scales and pads, matches the frame rate, converts sound, runs the encoder and tsMuxeR, levels the read rate | Nothing in the encoder depends on it |
+
 The goal is a maintainable, upstream-friendly extension rather than a separate MVC encoder with its own command-line interface. Changes specific to stereo encoding are kept in the `mvc/` directory where possible.
 
 > [!WARNING]
-> **Experimental software.** MVC streams have been exercised with an independent software decoder and on a Sony UBP-X700 Blu-ray player, but there is no guarantee that the encoded stream is 100% spec-compliant or that it will play on all players.
+> **Experimental software.** MVC streams have been exercised with an independent software decoder, on a Sony UBP-X700 Blu-ray player and on a PlayStation 3, but there is no guarantee that the encoded stream is 100% spec-compliant or that it will play on all players.
 
 ## Features
 
@@ -30,12 +37,6 @@ make -j"$(nproc)" x264
 ./x264 --help
 ```
 
-Check a finished Blu-ray 3D ISO or raw MVC stream against the format limits:
-
-```sh
-python3 tools/check-bd3d.py movie.iso stereo.mvc
-```
-
 ### Nix / NixOS
 
 ```sh
@@ -46,9 +47,9 @@ nix flake check -L
 
 The package selects NASM explicitly on x86-64 and preserves x264's existing assembly optimizations. The flake installs available documentation files if present; it does not require any particular `README`, `LICENSE`, `COPYING`, or `AUTHORS` filename. A complete NixOS build has **not** been verified in the development environment.
 
-## Usage
+## The encoder: `x264`
 
-The executable is **`x264`**, not `x264-mvc`. Normal x264 syntax still applies; MVC options are additive and use the `--mvc-` prefix.
+Everything in this chapter is the encoder alone. The executable is **`x264`**, not `x264-mvc`. Normal x264 syntax still applies; MVC options are additive and use the `--mvc-` prefix.
 
 ### Standard 2D H.264/AVC
 
@@ -123,49 +124,115 @@ Flags are applied in command-line order.
 
 For additional encoder options, run `x264 --fullhelp`. The normal 2D x264 options are not replaced by a custom frontend.
 
-## Blu-ray 3D
+### Blu-ray 3D presets
 
-`encode-mvc.ps1` turns a side-by-side or top/bottom file into a Blu-ray 3D ISO (needs ffmpeg and tsMuxeR 4.0.0):
+| | `--mvc-bluray3d` | `--mvc-bluray3d-max` |
+| --- | --- | --- |
+| For | discs and players that read 48 Mb/s for everything together | the most the Blu-ray 3D format allows: 48 Mb/s per view, 64 Mb/s together |
+| Peak of both views together | 40000 kb/s | 60000 kb/s |
+| Buffer of both views together | 20000 kbit | 20000 kbit |
+| Deblocking filter | on | off while the peak is above 48000 kb/s, as the format requires |
+| The same in both | level 4.1, 6 slices per view, 3 B pictures, 3 references per view, a keyframe every second, offset metadata, no view above 40000 kb/s | |
 
-```powershell
-.\encode-mvc.ps1 movie.full_tab.mkv -OutDir out
-python tools\check-bd3d.py out\movie.full_tab.iso
+```sh
+# For a disc
+x264 --mvc-bluray3d --mvc-layout tb --preset slower --crf 18 --fps 24000/1001 \
+  -o movie.mvc top-bottom.y4m
+
+# The highest rates of the format
+x264 --mvc-bluray3d-max --mvc-layout tb --preset slower --crf 14 --fps 24000/1001 \
+  -o movie.mvc top-bottom.y4m
+
+# In between: more than the disc preset, and deblocking stays on
+x264 --mvc-bluray3d-max --mvc-combined-vbv-maxrate 48000 --mvc-layout tb --crf 16 \
+  --fps 24000/1001 -o movie.mvc top-bottom.y4m
+
+# A preset with your own values: they always win
+x264 --mvc-bluray3d --mvc-combined-vbv-maxrate 80000 --mvc-combined-vbv-bufsize 60000 \
+  --mvc-inter-b --ref 6 --mvc-layout tb -o movie.mvc top-bottom.y4m
+
+# Two passes to an average for both views together
+x264 --mvc-bluray3d --mvc-layout tb --mvc-combined-bitrate 25000 --pass 1 -o NUL top-bottom.y4m
+x264 --mvc-bluray3d --mvc-layout tb --mvc-combined-bitrate 25000 --pass 2 -o movie.mvc top-bottom.y4m
 ```
 
-By default everything stays safe for real discs and standard players. The encoder does this with one preset, `--mvc-bluray3d`:
+Use `--mvc-bluray3d` unless you need more. A limit only matters in scenes that reach it: at ordinary quality settings both presets spend about the same, and the disc preset then looks slightly better because it keeps deblocking.
 
-| Setting | Preset value |
-| --- | --- |
-| Peak of both views together | 40000 kb/s, 20000 kbit buffer |
-| Structure | level 4.1, 6 slices per view, 3 B pictures, 3 references per view, a keyframe every second, offset metadata |
+They are presets, nothing more. Every option given explicitly overrides them, with a warning when the result leaves the format. Without a preset nothing is limited.
 
-These follow the public [BDA white paper 2.B, July 2011](https://web.archive.org/web/2012/http://www.blu-raydisc.com/assets/Downloadablefile/BD-ROM-AV-WhitePaper_110712.pdf), chapter 6 and Annex A. It allows three picture formats in 3D: **1920x1080 at 23.976, 1280x720 at 59.94 and 1280x720 at 50**. Exactly 24 fps is a 2D format, so the script plays 24 fps sources 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
+Only the total is limited. Each view gets what its content needs at that moment; `--mvc-split even` or `--mvc-split 60` fixes the shares instead.
 
-It is only a preset. Every option given explicitly overrides it, with a warning when the result leaves the Blu-ray 3D format. Without the preset nothing is limited.
+The values follow the public [BDA white paper 2.B, July 2011](https://web.archive.org/web/2012/http://www.blu-raydisc.com/assets/Downloadablefile/BD-ROM-AV-WhitePaper_110712.pdf), chapter 6 and Annex A. It allows three picture formats in 3D: **1920x1080 at 23.976, 1280x720 at 59.94 and 1280x720 at 50**. Exactly 24 fps is a 2D format. The encoder warns about others but does not change the frame rate; the script does.
 
-Only the total is limited. Each view gets what its content needs at that moment; `-Split even` or `-Split 60` fixes the shares instead.
+### Speed
 
-After muxing, the script holds video, audio and overhead of both views together to 48 Mb/s (`-DiscRate` changes it). The white paper allows up to 64 Mb/s for both together and 48 for each. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change.
+Both views are encoded at the same time, the second one a picture behind the first. On an 8-core, 16-thread CPU with `--preset slower` this took a 1080p film clip from 8.1 to 15.5 pictures per second and per view. While the peak is not reached, the output is bit for bit the same as with the views in turn (`--mvc-serial`). Near the peak two runs can differ slightly, as in any x264 encode with sliced threads and a peak.
 
-The tsMuxeR 4.0.0 release can leave more than the allowed 100 ms between two clock references in demanding scenes. `tools/tsmuxer-3d-clock.patch` fixes that; the script uses a patched build from `downloaded-tools\tsMuxeR-3d-clock` when there is one, and warns otherwise.
+Each view uses one thread per slice, so more slices would use more threads, but every slice costs quality. The presets stay at the six the format requires.
+
+## The script: `encode-mvc.ps1`
+
+Everything in this chapter is done by the script, not by the encoder. It needs ffmpeg and tsMuxeR and downloads them when they are missing.
+
+```powershell
+.\encode-mvc.ps1 movie.full_tab.mkv -OutDir out                  # a disc: 48 Mb/s for everything
+.\encode-mvc.ps1 movie.full_tab.mkv -Target max -Crf 14          # the most the format allows: 64 Mb/s
+.\encode-mvc.ps1 movie.full_tab.mkv -Target max -MaxBitrate 48000 # in between, deblocking stays on
+.\encode-mvc.ps1 movie.hsbs.mp4 -EyeHeight 720                   # 1280x720 per eye
+.\encode-mvc.ps1 movie.mkv -Format ftab -Output mvc              # name the layout; only the video stream
+.\encode-mvc.ps1 movie.full_tab.mkv -TwoPass -TargetBitrate 25000
+```
 
 For players that can do more, or files that never go on a disc:
 
 ```powershell
 .\encode-mvc.ps1 movie.full_tab.mkv -MaxBitrate 80000 -BufSize 60000   # your own peak
 .\encode-mvc.ps1 movie.full_tab.mkv -NoLimits                          # no limits, source frame rate
-.\encode-mvc.ps1 movie.full_tab.mkv -X264Args "--mvc-inter-b --ref 6"  # any x264 option, overrides the script
+.\encode-mvc.ps1 movie.full_tab.mkv -X264Args "--mvc-inter-b --ref 6"  # any encoder option, overrides the script
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `-Target disc\|max` | The limits: `disc` (default) uses `--mvc-bluray3d` and 48 Mb/s for everything, `max` uses `--mvc-bluray3d-max` and 64 Mb/s |
+| `-MaxBitrate`, `-BufSize` | Video peak (kb/s) and buffer (kbit) of both eyes; replace those of the target |
+| `-DiscRate` | Read rate of everything together in kb/s; replaces that of the target |
+| `-Split auto\|even\|1-99` | How the eyes share the peak |
+| `-Crf`, `-TargetBitrate`, `-TwoPass`, `-Preset` | Quality or average bitrate, as in x264 |
+| `-Format`, `-IgnoreSar` | 3D layout, when the file name does not tell; ignore the source's pixel aspect |
+| `-EyeHeight 1080\|720`, `-Fps` | Picture size per eye and frame rate |
+| `-Output iso\|mvc`, `-OutDir`, `-Name` | What to write and where |
+| `-NoLimits`, `-X264Args` | Leave the Blu-ray 3D limits; extra encoder options |
+
+`Get-Help .\encode-mvc.ps1 -Detailed` describes all of them.
+
+What it does besides calling the encoder:
+
+- **Picture:** scales each eye into 1920x1080 or 1280x720 with the right proportions and black bars.
+- **Frame rate:** picks one the 3D format has. 24 fps and 60 fps sources play 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
+- **Sound and subtitles:** copies what a disc can hold, converts other sound to AC-3 640 kb/s, and has text subtitles drawn as pictures.
+- **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`).
+
+**tsMuxeR and the clock references:** levelling the read rate needs a tsMuxeR built with `tools/tsmuxer-3d-clock.patch` (for 4.0.0). The releases, up to and including 4.1.0-rc1, write valid files on their own, but too few clock references to stay within the allowed 100 ms once packets move. The script uses a patched build from `downloaded-tools\tsMuxeR-3d-clock` when there is one, and warns otherwise.
+
+## The checker: `tools/check-bd3d.py`
+
+Checks a finished ISO or a raw MVC stream against the limits and the picture structure of the white paper:
+
+```sh
+python3 tools/check-bd3d.py movie.iso            # 48 Mb/s for both views together
+python3 tools/check-bd3d.py --max movie.iso      # made with -Target max: 64 together, 48 per view
+python3 tools/check-bd3d.py stereo.mvc           # structure only
 ```
 
 ## Current limitations
 
 - MVC encoding supports **progressive 8-bit YUV 4:2:0** pictures. Input formats that require conversion depend on the enabled x264 input modules and filters.
 - Only **two views** are supported: one AVC base view and one MVC dependent view.
-- MVC output is **raw Annex B** only; disc structures, transport-stream multiplexing, and Blu-ray 3D authoring are outside this program's scope.
+- The encoder writes **raw Annex B** only; disc structures and multiplexing are done by the script and tsMuxeR.
 - To keep eye GOPs synchronized, MVC mode disables adaptive B-frame placement, scenecut insertion, and open GOP. The normal 2D path is not subject to these MVC restrictions.
-- Inter-view references currently require slice-based threading and can change encode throughput. Per-view decoded-picture-buffer limits also apply.
+- Inter-view references require slice-based threading, one thread per slice and view. Per-view decoded-picture-buffer limits also apply.
 - `--qpfile`, pulldown, VFR, interlaced encoding, and timecode output are not currently supported in MVC mode.
-- Dependent-view I/IDR pictures using inter-view prediction are coded through MVC P-slice syntax with a reconstructed base-view reference. **Compatibility with consumer hardware remains unverified.**
+- Dependent-view I/IDR pictures using inter-view prediction are coded through MVC P-slice syntax with a reconstructed base-view reference. It plays on the two players named above; others are untested.
 - Software decoding tests and a small number of bit-identical 2D comparisons do not establish comprehensive H.264/MVC conformance or 100% CLI equivalence across every build and option combination.
 
 For implementation details and additional constraints, see [README-MVC.md](README-MVC.md).
@@ -175,7 +242,7 @@ For implementation details and additional constraints, see [README-MVC.md](READM
 - `x264.c`: small extensions to the original CLI option parsing and encode dispatch.
 - `mvc/`: MVC input coordination, output NAL handling, and related glue.
 - `encoder/`, `common/`, and `x264.h`: targeted extensions for reconstructed-view references, MVC bitstream signaling, and prediction.
-- `tools/check-bd3d.py`: checks a finished ISO (read rate, late pictures, clock gaps) or raw MVC stream, and the picture structure against the white paper.
+- `encode-mvc.ps1`, `tools/`: the script, its read rate leveller, the checker and the tsMuxeR patch. None of them is needed to build or use the encoder.
 
 Contributions are welcome, particularly around independent conformance testing, reference-picture-list correctness, performance profiling, wider stock-x264 regression coverage, and real-player compatibility. Please include a reproducible test case and note whether a change affects 2D encoding, MVC encoding, or both. No upstream acceptance or certification is implied.
 
