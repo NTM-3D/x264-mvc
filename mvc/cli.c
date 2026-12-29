@@ -486,10 +486,6 @@ static void mvc_bluray_preset( x264_param_t *p, x264_mvc_cli_opts_t *o, int w, i
     if( p->i_keyint_max < 0 )
         p->i_keyint_max = fps < 1 ? 1 : (int)(fps + .5);
     /* The total always applies; limits given for one view are extra ceilings. */
-    if( !o->combined_vbv_maxrate )
-        o->combined_vbv_maxrate = o->bluray3d == 2 ? 60000 : 40000;
-    if( !o->combined_vbv_bufsize )
-        o->combined_vbv_bufsize = 20000;
     /* Annex A.4: no deblocking when both views together may exceed 48000 kb/s. */
     if( p->b_deblocking_filter == MVC_DEBLOCK_AUTO )
         p->b_deblocking_filter = o->combined_vbv_maxrate <= 48000;
@@ -543,6 +539,12 @@ int x264_mvc_cli_encode( const x264_param_t *param, const x264_mvc_cli_opts_t *o
     if( param->rc.b_stat_write && param->rc.b_stat_read ) goto done;
     view_opt = *opt;
     opt = &view_opt;
+    if( opt->bluray3d )
+    {
+        /* Set here because the plan of a second pass needs them too. */
+        if( !view_opt.combined_vbv_maxrate ) view_opt.combined_vbv_maxrate = opt->bluray3d == 2 ? 60000 : 40000;
+        if( !view_opt.combined_vbv_bufsize ) view_opt.combined_vbv_bufsize = 20000;
+    }
     if( !opt->bluray3d && !!opt->combined_vbv_maxrate != !!opt->combined_vbv_bufsize )
     {
         fprintf(stderr,"x264 MVC: combined VBV requires both --mvc-combined-vbv-* options\n");
