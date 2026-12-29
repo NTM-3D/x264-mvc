@@ -93,6 +93,7 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-combined-vbv-maxrate KBPS`, `--mvc-combined-vbv-bufsize KBIT` | Peak and buffer for both views together |
 | `--mvc-split auto\|even\|1-99` | How the views share them (default `auto`: by need) |
 | `--mvc-dependent-bitrate`, `--mvc-dependent-vbv-maxrate`, `--mvc-dependent-vbv-bufsize` | Separate values for the dependent view |
+| `--mvc-no-joint-ratecontrol` | Keep the separate target rates of the views in the second pass |
 | `--mvc-rc-trace FILE` | Write the size of every picture pair and the buffer fill as CSV |
 | `--mvc-serial` | Code the views in turn instead of at the same time (diagnostics) |
 
@@ -111,8 +112,7 @@ is explicitly supplied. Standard `--seek` counts pairs when MVC is active.
 * Both eyes share an enforced, deterministic GOP structure. Adaptive B-frame
   placement, scenecut insertion, and open GOP are disabled **only in MVC mode**
   to prevent drift between the two separately optimized x264 encoders.
-* The MVC joint DPB limit is eight pictures per view. Threads work on the
-  slices of a picture, not on several pictures of a view.
+* Threads work on the slices of a picture, not on several pictures of a view.
 * `--qpfile`, pulldown, timecode output, VFR, and interlaced encoding are not
   supported in MVC mode. Ordinary 2D modes keep stock support. MVC two-pass
   mode keeps separate statistics for each eye.
@@ -149,5 +149,5 @@ is GPL-2.0-or-later. Source licenses do not grant AVC/MVC patent rights.
 Release validation: native scalar GCC build, independent edge264-mvc software
 decode of test clips, stock x264 2D byte-comparison on representative test
 vectors, and a targeted AddressSanitizer check of independent right-eye input.
-Discs made with the script have been played on a PlayStation 3. This does not
+A disc made with the script has been played on a PlayStation 3. This does not
 establish full MVC conformance, playback on every player, or NixOS build success.

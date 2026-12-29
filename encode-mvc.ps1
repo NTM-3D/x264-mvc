@@ -220,13 +220,12 @@ if (-not $ffmpeg -or -not $ffprobe) {
     $ffprobe = Join-Path (Split-Path -Parent $ffmpeg) 'ffprobe.exe'
 }
 if ($Output -eq 'iso') {
-    # Pinned: 2.20.0 leaves more than 0.1 s between clock references, which the transport stream rules forbid.
-    # A tsMuxeR built with tools/tsmuxer-3d-clock.patch writes the clock references of a 3D disc close enough together
-    # for any split of the read rate; the release leaves gaps above 100 ms in demanding scenes.
+    # tsMuxeR 4.0.0 built with tools/tsmuxer-3d-clock.patch. It writes the clock references of a 3D disc close enough
+    # together for any split of the read rate; the tsMuxeR releases leave gaps above 100 ms once packets are moved.
     $clockMuxer = Join-Path $root 'downloaded-tools\tsMuxeR-3d-clock\tsMuxeR.exe'
-    if (-not $TsMuxer -and (Test-Path -LiteralPath $clockMuxer)) { $TsMuxer = $clockMuxer }
-    elseif (-not $TsMuxer) { Write-Warning 'Using the tsMuxeR release; clock references can be more than 100 ms apart. See tools/tsmuxer-3d-clock.patch.' }
-    $tsmuxer = if ($TsMuxer) { $TsMuxer } else { Get-ReleaseTool 'teaching-droid/tsMuxer' 'windows-x64\.zip$' 'tsMuxeR.exe' 'v4.0.0' }
+    $tsmuxer = if ($TsMuxer) { $TsMuxer }
+    elseif (Test-Path -LiteralPath $clockMuxer) { $clockMuxer }
+    else { Get-ReleaseTool 'NTM-3D/x264-mvc' '^tsMuxeR-3d-clock-win64\.zip$' 'tsMuxeR.exe' 'v2.0.0' }
     if (-not (Test-Path -LiteralPath $tsmuxer)) { throw "tsMuxeR.exe not found at '$tsmuxer'." }
 }
 

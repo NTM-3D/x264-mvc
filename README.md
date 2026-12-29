@@ -37,6 +37,10 @@ make -j"$(nproc)" x264
 ./x264 --help
 ```
 
+### Windows
+
+Ready-made builds are on the [release page](https://github.com/NTM-3D/x264-mvc/releases). To build it yourself, use the MSYS2 MinGW 64-bit shell with GCC, Make and NASM, and the commands above with `x264.exe` as the Make target. The release build has no FFmpeg input: it reads Y4M and raw video, and the script feeds it from ffmpeg.
+
 ### Nix / NixOS
 
 ```sh
@@ -172,7 +176,7 @@ Each view uses one thread per slice, so more slices would use more threads, but 
 
 ## The script: `encode-mvc.ps1`
 
-Everything in this chapter is done by the script, not by the encoder. It needs ffmpeg and tsMuxeR and downloads them when they are missing.
+Everything in this chapter is done by the script, not by the encoder. It needs `x264.exe`, ffmpeg and tsMuxeR, and downloads what is missing after checking its checksum.
 
 ```powershell
 .\encode-mvc.ps1 movie.full_tab.mkv -OutDir out                  # a disc: 48 Mb/s for everything
@@ -215,7 +219,7 @@ What it does besides calling the encoder:
 - **Sound and subtitles:** copies what a disc can hold, converts other sound to AC-3 640 kb/s, and has text subtitles drawn as pictures.
 - **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`).
 
-**tsMuxeR and the clock references:** levelling the read rate needs a tsMuxeR built with `tools/tsmuxer-3d-clock.patch` (for 4.0.0). The releases, up to and including 4.1.0-rc1, write valid files on their own, but too few clock references to stay within the allowed 100 ms once packets move. The script uses a patched build from `downloaded-tools\tsMuxeR-3d-clock` when there is one, and warns otherwise.
+**tsMuxeR and the clock references:** levelling the read rate needs a tsMuxeR built with `tools/tsmuxer-3d-clock.patch` (for 4.0.0). The releases, up to and including 4.1.0-rc1, write valid files on their own, but too few clock references to stay within the allowed 100 ms once packets move. The script therefore downloads a patched build from this project's v2.0.0 release, or uses your own from `downloaded-tools\tsMuxeR-3d-clock`. With `-TsMuxer` you can name another one; check its discs with the checker below. The change has been [proposed to tsMuxeR](https://github.com/teaching-droid/tsMuxer/issues/84).
 
 ## The checker: `tools/check-bd3d.py`
 
