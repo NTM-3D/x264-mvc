@@ -306,6 +306,7 @@ The ISO is written next to the video. The first run needs the internet, for ffmp
 .\encode-mvc.ps1 clip60.fsbs.mp4 -HighFps blend                  # 60 fps source, stay at 1920x1080
 .\encode-mvc.ps1 movie.mkv -Format ftab -Output mvc              # name the layout; only the video stream
 .\encode-mvc.ps1 movie.full_tab.mkv -TwoPass -TargetBitrate 25000
+.\encode-mvc.ps1 movie.full_tab.mkv -DiscSize BD25               # fill a 25 GB disc, never more
 .\encode-mvc.ps1 movie.htab.mkv -SubDepth 12                     # subtitles 12 pixels in front of the screen
 ```
 
@@ -325,6 +326,7 @@ For players that can do more, or files that never go on a disc:
 | `-DiscRate` | Read rate of everything together in kb/s; replaces that of the target |
 | `-Split auto\|even\|1-99` | How the eyes share the peak |
 | `-Crf`, `-Preset`, `-TargetBitrate`, `-TwoPass` | [Quality, speed](#quality-speed-and-limits) or average bitrate, as in x264. Without them the encoder's preset decides: CRF 14, `slower` |
+| `-DiscSize BD25\|BD50` | Make the ISO [fit a disc](#fitting-a-disc) and use its room; also a size in GB. Replaces `-Crf` and `-TargetBitrate` |
 | `-Format` | 3D layout, when the file name does not tell, see below |
 | `-SwapEyes` | The input has the right eye first. Set by itself when the file name says `rl`; `-SwapEyes:$false` keeps the order |
 | `-IgnoreSar` | Ignore the source's pixel aspect |
@@ -355,6 +357,23 @@ What it does besides calling the encoder:
 - **Sound:** copies what a disc can hold and converts other sound to AC-3 640 kb/s. On a disc a TrueHD track also carries an AC-3 version of itself, and players may stay silent without it. MKV files lack that part, so the script adds it (`tools/TrueHdCore.cs`); the lossless sound stays as it is.
 - **Subtitles:** text (drawn as pictures by tsMuxeR) and image subtitles (PGS) of the size of the disc picture go on 3D plane 0 with the depth of `-SubDepth`; without it the script asks before it starts. Positive is in front of the screen, in pixels per eye. What cannot work on a disc is left out, and the script says which tracks and why: images of another size, such as 3840x2160, tracks drawn for both eyes (`3D` in their title), formats a disc does not have, and everything after the first 32 tracks, the most a disc can hold.
 - **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`). It also measures how much video a player has to store ahead, and warns above the 30 Mbit it must have room for.
+
+### Fitting a disc
+
+`-DiscSize BD25` or `BD50` sets the bitrate so that the ISO fits the disc and uses its room.
+
+1. Sound and subtitles are converted first, packed as on the disc and measured.
+2. The disc size, less 7 % margin, sound, subtitles and the overhead of the disc format, divided by the length of the film, is the video bitrate for both eyes together.
+3. The video is encoded in two passes at that average. The peak limits are the same as with `-Crf`.
+4. The size of the video is checked before the ISO is made. If it does not fit, the second pass is repeated at a lower bitrate.
+
+The margin covers the inaccuracy of two-pass encoding: tests ended between 5 % under and 3 % over the target.
+
+| | BD25 | BD50 |
+| --- | --- | --- |
+| Bytes | 25,025,314,816 | 50,050,629,632 |
+
+The average is limited to 90 % of the peak, so a short film may not fill a BD50. With less than 4 Mb/s left for the video, the script stops before encoding. The temporary files need about as much room as the ISO.
 
 **The patched tsMuxeR:** `tools/tsmuxer-3d.patch` (for 4.0.0) fixes three things in tsMuxeR:
 

@@ -42,6 +42,9 @@
 .PARAMETER Preset
   How hard the encoder works, as in x264: medium, slower, veryslow ... Slower gives a smaller file at the same quality.
   Default: that of the encoder's Blu-ray 3D preset, slower.
+.PARAMETER DiscSize
+  Make the ISO fit a disc and use its room for the picture: BD25, BD50, or a size in GB (1 GB = 1000000000 bytes).
+  Sound and subtitles are prepared and measured first; the video gets the rest, less a margin of 7 %, in two passes.
 .PARAMETER TargetBitrate
   Average of both eyes in kb/s instead of a quality.
 .PARAMETER TwoPass
@@ -95,6 +98,7 @@ param(
     [int]$MaxBitrate = 0,
     [int]$BufSize = 0,
     [int]$TargetBitrate = 0,
+    [string]$DiscSize = '',
     [string]$Split = 'auto',
     [int]$DiscRate = 0,
     [string]$Preset = '',
@@ -114,7 +118,7 @@ if ($null -ne $SubDepth -and [math]::Abs($SubDepth) -gt 127) { throw '-SubDepth 
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-SwapEyes] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-SubDepth -127..127] [-Name file]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-DiscSize BD25|BD50|GB] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-SubDepth -127..127] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB_RL.mp4) unless -Format is given.'
     exit
@@ -127,7 +131,18 @@ $userPeak = $MaxBitrate -gt 0
 if (-not $userPeak) { $MaxBitrate = $limits.Video }
 if ($BufSize -le 0) { $BufSize = $limits.Buffer }
 if ($DiscRate -le 0) { $DiscRate = $limits.Rate }
-if ($TwoPass -and $TargetBitrate -le 0) { throw '-TwoPass needs -TargetBitrate.' }
+$discBytes = 0
+if ($DiscSize) {
+    $gb = 0.0
+    if ($DiscSize -eq 'BD25') { $discBytes = 25025314816 }
+    elseif ($DiscSize -eq 'BD50') { $discBytes = 50050629632 }
+    elseif ([double]::TryParse($DiscSize, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$gb) -and $gb -gt 0) { $discBytes = [long]($gb * 1e9) }
+    else { throw "-DiscSize is BD25, BD50 or a size in GB, not '$DiscSize'." }
+    if ($TargetBitrate -gt 0 -or $Crf -ge 0) { throw '-DiscSize works out the bitrate itself; leave out -Crf and -TargetBitrate.' }
+    if ($Output -ne 'iso') { throw '-DiscSize needs -Output iso.' }
+    $TwoPass = $true
+}
+if ($TwoPass -and $TargetBitrate -le 0 -and -not $DiscSize) { throw '-TwoPass needs -TargetBitrate.' }
 
 $root = $PSScriptRoot
 if (-not $root) { $root = (Get-Location).Path }
@@ -502,6 +517,127 @@ try {
     $mvcTemp = Join-Path $temp 'stereo.mvc'
     $bat = Join-Path $temp 'encode.bat'
     $pathDirs = (@((Split-Path -Parent $ffmpeg), (Split-Path -Parent $x264)) | Select-Object -Unique) -join ';'
+    # Sound and subtitles come first: what is wrong with them shows before the long encode, and their size is known.
+    if ($Output -eq 'iso') {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $trackOutput = & $tsmuxer $inputFull 2>&1 | ForEach-Object { "$_" }
+        $ErrorActionPreference = $prevEap
+        $tracks = @()
+        $current = $null
+        foreach ($line in $trackOutput) {
+            if ($line -match 'Track ID:\s*(\d+)') { $current = [ordered]@{ Id = $matches[1]; Type = ''; Codec = ''; Lang = ''; Delay = 0 }; continue }
+            if ($line -match 'Stream type:\s*(.+)') { if ($current) { $current.Type = $matches[1].Trim() }; continue }
+            if ($line -match 'Stream ID:\s*(.+)') { if ($current) { $current.Codec = $matches[1].Trim(); $tracks += [pscustomobject]$current; $current = $null }; continue }
+        }
+
+        # Language and delay come after the stream ID, which completes a track.
+        $id = ''
+        foreach ($line in $trackOutput) {
+            if ($line -match 'Track ID:\s*(\d+)') { $id = $matches[1] }
+            elseif ($line -match 'Stream lang:\s*([a-z]{3})' -and $matches[1] -ne 'und') { $language = $matches[1]; $tracks | Where-Object { $_.Id -eq $id } | ForEach-Object { $_.Lang = $language } }
+            elseif ($line -match 'Stream delay:\s*(-?\d+)') { $delay = [int]$matches[1]; $tracks | Where-Object { $_.Id -eq $id } | ForEach-Object { $_.Delay = $delay } }
+        }
+
+        $inputFwd = $inputFull -replace '\\', '/'
+        $mvcFwd = $mvcTemp -replace '\\', '/'
+        $metaPath = Join-Path $temp 'remux.meta'
+        $metaLines = @("MUXOPT --blu-ray $muxLimit")
+        # The preset writes every message itself; tsMuxeR would only replace them with other values.
+        $insert = if ($NoLimits -and -not $subPlane) { ', insertSEI' } else { '' }
+        # tsMuxeR numbers a combined AVC/MVC track's MVC part 1 and its AVC part 2.
+        $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux$insert"
+        $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux$insert"
+        # Audio codecs a Blu-ray player accepts; anything else is converted to AC-3 at its maximum bitrate.
+        $audioFilter = "aresample=48000,$(if ($slow) { 'asetrate=47952,' })aresample=48000:async=1:first_pts=0"
+        $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_LPCM'
+        # Everything that has to be converted, read from the source in one go for each kind.
+        $retime = @(if ($slow) { $tracks | Where-Object { $_.Codec -match '^S_' -and ([int]$_.Id - 1) -in $subs } })
+        $convert = @($tracks | Where-Object { $_.Codec -match '^A_' -and ($slow -or ($_.Codec -notmatch "^($bdAudio)" -and -not ($_.Codec -eq 'A_MLP' -and $_.Type -eq 'TRUE-HD'))) })
+        $subArgs = @($retime | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") })
+        $audioArgs = @($convert | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-af', $audioFilter, '-c:a', 'ac3', '-b:a', '640k', '-ac', '6', (Join-Path $temp "audio_$($_.Id).ac3") })
+        $ErrorActionPreference = 'Continue'
+        if ($retime) { & $ffmpeg -v error -y -itsscale 1.001 -i $inputFull @subArgs 2>&1 | Out-Host }
+        if ($convert) { & $ffmpeg -v error -y -i $inputFull @audioArgs 2>&1 | Out-Host }
+        $ErrorActionPreference = $prevEap
+        foreach ($t in $tracks) {
+            if ($t.Type -eq 'H.264') { continue }
+            if ($t.Codec -match '^V_') { continue }
+            $lang = if ($t.Lang) { ", lang=$($t.Lang)" } else { '' }
+            if ($t.Codec -match '^S_') {
+                if (([int]$t.Id - 1) -notin $subs) { continue }
+                # tsMuxeR draws text as pictures and needs the picture size for that. Its own letters are tiny and touch the edge.
+                if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux, font-name=Arial, font-size=$([int]($canvasH / 20)), font-border=3, bottom-offset=$([int]($canvasH / 22))" }
+                if ($subPlane) { $lang += ', 3d-plane=0' }
+            }
+            if ($t.Codec -match '^S_' -and $slow) {
+                # Copied with its times stretched like the picture.
+                $stretched = Join-Path $temp "subs_$($t.Id).mkv"
+                if (-not (Test-Path -LiteralPath $stretched) -or (Get-Item -LiteralPath $stretched).Length -eq 0) { $failed = $true; throw "Subtitle conversion failed for track $($t.Id). Files kept in $temp" }
+                $metaLines += "$($t.Codec), $($stretched -replace '\\', '/'), track=1$lang"
+                continue
+            }
+            # tsMuxeR calls TrueHD A_MLP when the AC-3 part that a disc needs is missing, and A_AC3 when it is there.
+            if ($t.Codec -eq 'A_MLP' -and $t.Type -eq 'TRUE-HD' -and -not $slow) {
+                $thd = Join-Path $temp "audio_$($t.Id).thd"
+                $core = Join-Path $temp "core_$($t.Id).ac3"
+                $joined = Join-Path $temp "audio_$($t.Id).ac3"
+                $map = "0:$([int]$t.Id - 1)"
+                $ErrorActionPreference = 'Continue'
+                & $ffmpeg -v fatal -y -i $inputFull -map $map -c copy -f truehd $thd -map $map -af aresample=48000 -c:a ac3 -b:a 640k -ac 6 $core 2>&1 | Out-Host
+                $ffmpegExit = $LASTEXITCODE
+                $ErrorActionPreference = $prevEap
+                if ($ffmpegExit -ne 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
+                try { Add-Type -Path (Join-Path $root 'tools\TrueHdCore.cs') -IgnoreWarnings; [void][TrueHdCore]::Join($thd, $core, $joined) } catch { $failed = $true; throw }
+                Remove-Item -LiteralPath $thd, $core
+                Write-Host "Added the AC-3 part that a disc needs to TrueHD audio track $($t.Id)"
+                $metaLines += "A_AC3, $($joined -replace '\\', '/')$(if ($t.Delay) { ", timeshift=$($t.Delay)ms" })$lang"
+                continue
+            }
+            if ($t.Codec -match '^A_' -and ($slow -or $t.Codec -notmatch "^($bdAudio)")) {
+                $ac3 = Join-Path $temp "audio_$($t.Id).ac3"
+                if (-not (Test-Path -LiteralPath $ac3) -or (Get-Item -LiteralPath $ac3).Length -eq 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
+                Write-Host "Converted audio track $($t.Id) ($($t.Codec)) to AC-3$(if ($slow) { ', 0.1 % slower to match the picture' })"
+                $metaLines += "A_AC3, $($ac3 -replace '\\', '/')$lang"
+                continue
+            }
+            $metaLines += "$($t.Codec), $inputFwd, track=$($t.Id)$lang"
+        }
+    }
+
+    # What the disc has left for the video. Sound and subtitles are packed the way they go on the disc and measured, so
+    # that nothing about them is guessed. The rest was measured on finished discs: the packets of a disc add 192/184 to the
+    # video and about 100 bytes to each picture, its tables take 92 kB per second, and the file system 10 MB at most.
+    if ($discBytes) {
+        if ($duration -le 0) { throw 'The length of the source is unknown, so its share of a disc cannot be worked out.' }
+        $seconds = $duration * $(if ($slow) { 1.001 } else { 1 })
+        $others = 0
+        if ($metaLines.Count -gt 3) {
+            $othersMeta = Join-Path $temp 'others.meta'
+            $othersFile = Join-Path $temp 'others.m2ts'
+            [System.IO.File]::WriteAllText($othersMeta, ((@('MUXOPT') + ($metaLines | Select-Object -Skip 3)) -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            $ErrorActionPreference = 'Continue'
+            $othersLog = & $tsmuxer $othersMeta $othersFile 2>&1 | ForEach-Object { "$_" }
+            $othersExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($othersExit -ne 0 -or -not (Test-Path -LiteralPath $othersFile)) { $failed = $true; throw "Measuring sound and subtitles failed: $(($othersLog | Select-Object -Last 3) -join ' '). Files kept in $temp" }
+            $others = (Get-Item -LiteralPath $othersFile).Length
+            Remove-Item -LiteralPath $othersFile
+        }
+        $around = $others + 1e7 + $seconds * (92000 + 2 * 100 * $fpsMap[$fpsKey].Val)
+        # Two passes came out up to 3 % over the target in tests; 7 % margin keeps it to one round.
+        $videoRoomBytes = ($discBytes * 0.93 - $around) * 184 / 192
+        $videoMostBytes = ($discBytes * 0.998 - $around) * 184 / 192
+        $TargetBitrate = [int][math]::Floor([math]::Max(0.0, $videoRoomBytes) * 8 / $seconds / 1000)
+        Write-Host ("Disc  : {0:N2} GB; sound and subtitles take {1:N2} GB, which leaves {2} kb/s for the video" -f ($discBytes / 1e9), ($others / 1e9), $TargetBitrate)
+        if ($TargetBitrate -lt 4000) { throw 'That is too little for both eyes. Use a larger disc or a source with fewer sound tracks.' }
+        # Two-pass needs room between the average and the peak to spread the bits.
+        if ((-not $NoLimits -or $userPeak) -and $TargetBitrate -gt 0.9 * $MaxBitrate) {
+            $TargetBitrate = [int](0.9 * $MaxBitrate)
+            Write-Host "        More than the peak of the disc allows; the video gets $TargetBitrate kb/s and the disc is not filled."
+        }
+    }
+
     $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' })$(if ($Preset) { " --preset $Preset" }) --force-cfr --output-csp i420$(if ($TargetBitrate -gt 0) { " --mvc-combined-bitrate $TargetBitrate" } elseif ($Crf -ge 0) { " --crf $($Crf.ToString([Globalization.CultureInfo]::InvariantCulture))" })$(if ($subPlane) { " --mvc-plane 0:$SubDepth" })$rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 $X264Args"
     $inputArgs = "-i `"$(Format-Bat $inputFull)`""
     $stripSei = ''
@@ -519,46 +655,60 @@ try {
     }
     $feed = "$stripSei`"$(Format-Bat $ffmpeg)`" -y -progress `"$(Format-Bat $temp)\ffmpeg_progress.txt`" $inputArgs $(Format-Bat $vf) -f rawvideo -pix_fmt yuv420p - 2> `"$(Format-Bat $temp)\ffmpeg.log`""
     $x264Exe = "`"$(Format-Bat $x264)`""
-    # The file is UTF-8, and cmd reads it in the old code page unless told so: names with letters beyond ASCII would break.
-    $lines = @('@echo off', 'chcp 65001 >nul', "set `"PATH=$(Format-Bat $pathDirs);%PATH%`"")
-    if ($TwoPass) {
-        $stats = "$(Format-Bat $temp)\pass.log"
-        $lines += "$feed | $x264Exe $encodeArgs --pass 1 --stats `"$stats`" -o NUL - > `"$(Format-Bat $temp)\encode.log`" 2>&1"
-        $lines += 'if errorlevel 1 exit /b 1'
-        $lines += "$feed | $x264Exe $encodeArgs --pass 2 --stats `"$stats`" -o `"$(Format-Bat $mvcTemp)`" - >> `"$(Format-Bat $temp)\encode.log`" 2>&1"
-    } else {
-        $lines += "$feed | $x264Exe $encodeArgs -o `"$(Format-Bat $mvcTemp)`" - > `"$(Format-Bat $temp)\encode.log`" 2>&1"
-    }
-    $batContent = ($lines -join "`r`n") + "`r`n"
-    [System.IO.File]::WriteAllText($bat, $batContent, (New-Object System.Text.UTF8Encoding($false)))
-    $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c `"$bat`"" -PassThru -WindowStyle Hidden
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while (-not $proc.HasExited) {
-        $pf = "$temp\ffmpeg_progress.txt"
-        if (Test-Path -LiteralPath $pf) {
-            $pl = Get-Content -LiteralPath $pf -Tail 40 -ErrorAction SilentlyContinue
-            $fl = $pl | Where-Object { $_ -match '^frame=' } | Select-Object -Last 1
-            $ot = $pl | Where-Object { $_ -match '^out_time_ms=' } | Select-Object -Last 1
-            $fnum = 0
-            if ($fl -match 'frame=(\d+)') { $fnum = [int]$matches[1] }
-            $pct = -1
-            $status = "frame $fnum"
-            if ($ot -and $duration -gt 0) {
-                $sec = 0
-                try { $sec = [double]($ot -replace 'out_time_ms=', '') / 1000000.0 } catch { }
-                $pct = [math]::Max(0, [math]::Min(100, [math]::Round(($sec / $duration) * 100, 1)))
-                $status = "frame $fnum, $pct%, elapsed $([int]$sw.Elapsed.TotalSeconds)s"
+    $again = $false
+    while ($true) {
+        # The file is UTF-8, and cmd reads it in the old code page unless told so: names with letters beyond ASCII would break.
+        $lines = @('@echo off', 'chcp 65001 >nul', "set `"PATH=$(Format-Bat $pathDirs);%PATH%`"")
+        if ($TwoPass) {
+            $stats = "$(Format-Bat $temp)\pass.log"
+            if (-not $again) {
+                $lines += "$feed | $x264Exe $encodeArgs --pass 1 --stats `"$stats`" -o NUL - > `"$(Format-Bat $temp)\encode.log`" 2>&1"
+                $lines += 'if errorlevel 1 exit /b 1'
             }
-            Write-Progress -Activity 'Encoding MVC' -Status $status -PercentComplete $pct
+            $lines += "$feed | $x264Exe $encodeArgs --pass 2 --stats `"$stats`" -o `"$(Format-Bat $mvcTemp)`" - >> `"$(Format-Bat $temp)\encode.log`" 2>&1"
+        } else {
+            $lines += "$feed | $x264Exe $encodeArgs -o `"$(Format-Bat $mvcTemp)`" - > `"$(Format-Bat $temp)\encode.log`" 2>&1"
         }
-        Start-Sleep -Milliseconds 500
-    }
-    $proc.WaitForExit()
-    Write-Progress -Activity 'Encoding MVC' -Completed
-    if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $mvcTemp) -or (Get-Item -LiteralPath $mvcTemp).Length -eq 0) {
-        $failed = $true
-        $msg = "Encoding failed (exit code $($proc.ExitCode)). Logs kept in $temp`n--- x264 ---`n" + ((Get-Content "$temp\encode.log" -Tail 15 -ErrorAction SilentlyContinue) -join "`n") + "`n--- ffmpeg ---`n" + ((Get-Content "$temp\ffmpeg.log" -Tail 15 -ErrorAction SilentlyContinue) -join "`n")
-        throw $msg
+        $batContent = ($lines -join "`r`n") + "`r`n"
+        [System.IO.File]::WriteAllText($bat, $batContent, (New-Object System.Text.UTF8Encoding($false)))
+        $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c `"$bat`"" -PassThru -WindowStyle Hidden
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $proc.HasExited) {
+            $pf = "$temp\ffmpeg_progress.txt"
+            if (Test-Path -LiteralPath $pf) {
+                $pl = Get-Content -LiteralPath $pf -Tail 40 -ErrorAction SilentlyContinue
+                $fl = $pl | Where-Object { $_ -match '^frame=' } | Select-Object -Last 1
+                $ot = $pl | Where-Object { $_ -match '^out_time_ms=' } | Select-Object -Last 1
+                $fnum = 0
+                if ($fl -match 'frame=(\d+)') { $fnum = [int]$matches[1] }
+                $pct = -1
+                $status = "frame $fnum"
+                if ($ot -and $duration -gt 0) {
+                    $sec = 0
+                    try { $sec = [double]($ot -replace 'out_time_ms=', '') / 1000000.0 } catch { }
+                    $pct = [math]::Max(0, [math]::Min(100, [math]::Round(($sec / $duration) * 100, 1)))
+                    $status = "frame $fnum, $pct%, elapsed $([int]$sw.Elapsed.TotalSeconds)s"
+                }
+                Write-Progress -Activity 'Encoding MVC' -Status $status -PercentComplete $pct
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        $proc.WaitForExit()
+        Write-Progress -Activity 'Encoding MVC' -Completed
+        if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $mvcTemp) -or (Get-Item -LiteralPath $mvcTemp).Length -eq 0) {
+            $failed = $true
+            $msg = "Encoding failed (exit code $($proc.ExitCode)). Logs kept in $temp`n--- x264 ---`n" + ((Get-Content "$temp\encode.log" -Tail 15 -ErrorAction SilentlyContinue) -join "`n") + "`n--- ffmpeg ---`n" + ((Get-Content "$temp\ffmpeg.log" -Tail 15 -ErrorAction SilentlyContinue) -join "`n")
+            throw $msg
+        }
+        if (-not $discBytes) { break }
+        $videoBytes = (Get-Item -LiteralPath $mvcTemp).Length
+        if ($videoBytes -le $videoMostBytes) { break }
+        # The margin makes this unlikely. The first pass stays valid, so only the second is repeated.
+        if ($again) { $failed = $true; throw "The video does not fit the disc. Files kept in $temp" }
+        $again = $true
+        $TargetBitrate = [int]($TargetBitrate * $videoRoomBytes / $videoBytes * 0.98)
+        $encodeArgs = $encodeArgs -replace '--mvc-combined-bitrate \d+', "--mvc-combined-bitrate $TargetBitrate"
+        Write-Warning "The video came out too large for the disc; repeating the second pass at $TargetBitrate kb/s."
     }
 
     if ($Output -eq 'mvc') {
@@ -568,90 +718,6 @@ try {
         return
     }
 
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $trackOutput = & $tsmuxer $inputFull 2>&1 | ForEach-Object { "$_" }
-    $ErrorActionPreference = $prevEap
-    $tracks = @()
-    $current = $null
-    foreach ($line in $trackOutput) {
-        if ($line -match 'Track ID:\s*(\d+)') { $current = [ordered]@{ Id = $matches[1]; Type = ''; Codec = ''; Lang = ''; Delay = 0 }; continue }
-        if ($line -match 'Stream type:\s*(.+)') { if ($current) { $current.Type = $matches[1].Trim() }; continue }
-        if ($line -match 'Stream ID:\s*(.+)') { if ($current) { $current.Codec = $matches[1].Trim(); $tracks += [pscustomobject]$current; $current = $null }; continue }
-    }
-
-    # Language and delay come after the stream ID, which completes a track.
-    $id = ''
-    foreach ($line in $trackOutput) {
-        if ($line -match 'Track ID:\s*(\d+)') { $id = $matches[1] }
-        elseif ($line -match 'Stream lang:\s*([a-z]{3})' -and $matches[1] -ne 'und') { $language = $matches[1]; $tracks | Where-Object { $_.Id -eq $id } | ForEach-Object { $_.Lang = $language } }
-        elseif ($line -match 'Stream delay:\s*(-?\d+)') { $delay = [int]$matches[1]; $tracks | Where-Object { $_.Id -eq $id } | ForEach-Object { $_.Delay = $delay } }
-    }
-
-    $inputFwd = $inputFull -replace '\\', '/'
-    $mvcFwd = $mvcTemp -replace '\\', '/'
-    $metaPath = Join-Path $temp 'remux.meta'
-    $metaLines = @("MUXOPT --blu-ray $muxLimit")
-    # The preset writes every message itself; tsMuxeR would only replace them with other values.
-    $insert = if ($NoLimits -and -not $subPlane) { ', insertSEI' } else { '' }
-    # tsMuxeR numbers a combined AVC/MVC track's MVC part 1 and its AVC part 2.
-    $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux$insert"
-    $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux$insert"
-    # Audio codecs a Blu-ray player accepts; anything else is converted to AC-3 at its maximum bitrate.
-    $audioFilter = "aresample=48000,$(if ($slow) { 'asetrate=47952,' })aresample=48000:async=1:first_pts=0"
-    $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_LPCM'
-    # Everything that has to be converted, read from the source in one go for each kind.
-    $retime = @(if ($slow) { $tracks | Where-Object { $_.Codec -match '^S_' -and ([int]$_.Id - 1) -in $subs } })
-    $convert = @($tracks | Where-Object { $_.Codec -match '^A_' -and ($slow -or ($_.Codec -notmatch "^($bdAudio)" -and -not ($_.Codec -eq 'A_MLP' -and $_.Type -eq 'TRUE-HD'))) })
-    $subArgs = @($retime | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") })
-    $audioArgs = @($convert | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-af', $audioFilter, '-c:a', 'ac3', '-b:a', '640k', '-ac', '6', (Join-Path $temp "audio_$($_.Id).ac3") })
-    $ErrorActionPreference = 'Continue'
-    if ($retime) { & $ffmpeg -v error -y -itsscale 1.001 -i $inputFull @subArgs 2>&1 | Out-Host }
-    if ($convert) { & $ffmpeg -v error -y -i $inputFull @audioArgs 2>&1 | Out-Host }
-    $ErrorActionPreference = $prevEap
-    foreach ($t in $tracks) {
-        if ($t.Type -eq 'H.264') { continue }
-        if ($t.Codec -match '^V_') { continue }
-        $lang = if ($t.Lang) { ", lang=$($t.Lang)" } else { '' }
-        if ($t.Codec -match '^S_') {
-            if (([int]$t.Id - 1) -notin $subs) { continue }
-            # tsMuxeR draws text as pictures and needs the picture size for that. Its own letters are tiny and touch the edge.
-            if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux, font-name=Arial, font-size=$([int]($canvasH / 20)), font-border=3, bottom-offset=$([int]($canvasH / 22))" }
-            if ($subPlane) { $lang += ', 3d-plane=0' }
-        }
-        if ($t.Codec -match '^S_' -and $slow) {
-            # Copied with its times stretched like the picture.
-            $stretched = Join-Path $temp "subs_$($t.Id).mkv"
-            if (-not (Test-Path -LiteralPath $stretched) -or (Get-Item -LiteralPath $stretched).Length -eq 0) { $failed = $true; throw "Subtitle conversion failed for track $($t.Id). Files kept in $temp" }
-            $metaLines += "$($t.Codec), $($stretched -replace '\\', '/'), track=1$lang"
-            continue
-        }
-        # tsMuxeR calls TrueHD A_MLP when the AC-3 part that a disc needs is missing, and A_AC3 when it is there.
-        if ($t.Codec -eq 'A_MLP' -and $t.Type -eq 'TRUE-HD' -and -not $slow) {
-            $thd = Join-Path $temp "audio_$($t.Id).thd"
-            $core = Join-Path $temp "core_$($t.Id).ac3"
-            $joined = Join-Path $temp "audio_$($t.Id).ac3"
-            $map = "0:$([int]$t.Id - 1)"
-            $ErrorActionPreference = 'Continue'
-            & $ffmpeg -v fatal -y -i $inputFull -map $map -c copy -f truehd $thd -map $map -af aresample=48000 -c:a ac3 -b:a 640k -ac 6 $core 2>&1 | Out-Host
-            $ffmpegExit = $LASTEXITCODE
-            $ErrorActionPreference = $prevEap
-            if ($ffmpegExit -ne 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
-            try { Add-Type -Path (Join-Path $root 'tools\TrueHdCore.cs') -IgnoreWarnings; [void][TrueHdCore]::Join($thd, $core, $joined) } catch { $failed = $true; throw }
-            Remove-Item -LiteralPath $thd, $core
-            Write-Host "Added the AC-3 part that a disc needs to TrueHD audio track $($t.Id)"
-            $metaLines += "A_AC3, $($joined -replace '\\', '/')$(if ($t.Delay) { ", timeshift=$($t.Delay)ms" })$lang"
-            continue
-        }
-        if ($t.Codec -match '^A_' -and ($slow -or $t.Codec -notmatch "^($bdAudio)")) {
-            $ac3 = Join-Path $temp "audio_$($t.Id).ac3"
-            if (-not (Test-Path -LiteralPath $ac3) -or (Get-Item -LiteralPath $ac3).Length -eq 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
-            Write-Host "Converted audio track $($t.Id) ($($t.Codec)) to AC-3$(if ($slow) { ', 0.1 % slower to match the picture' })"
-            $metaLines += "A_AC3, $($ac3 -replace '\\', '/')$lang"
-            continue
-        }
-        $metaLines += "$($t.Codec), $inputFwd, track=$($t.Id)$lang"
-    }
     [System.IO.File]::WriteAllText($metaPath, ($metaLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
     $finalIso = Join-Path $OutDir ($outName + '.iso')
@@ -673,6 +739,11 @@ try {
     }
     (Get-Content (Join-Path $temp 'encode.log') -ErrorAction SilentlyContinue) -match 'kb/s total' | Out-Host
     Write-Host "Created $finalIso"
+    if ($discBytes) {
+        $isoBytes = (Get-Item -LiteralPath $finalIso).Length
+        Write-Host ("Disc  : {0:N2} of {1:N2} GB used ({2:P1})" -f ($isoBytes / 1e9), ($discBytes / 1e9), ($isoBytes / $discBytes))
+        if ($isoBytes -gt $discBytes) { Write-Warning 'The ISO is larger than the disc.' }
+    }
 }
 finally {
     if (-not $failed -and -not $KeepTemp) {
