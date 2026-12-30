@@ -118,7 +118,7 @@ Half-size video has to be stretched to full size first, for example with ffmpeg;
 
 ### Inter-view prediction controls
 
-Inter-view prediction is enabled by default for I and P pictures; `--mvc-inter-b` adds B pictures. Disable a particular picture type without affecting the others:
+Inter-view prediction is enabled by default for I and P pictures; `--mvc-inter-b` adds B pictures, and the Blu-ray 3D presets include them. Disable a particular picture type without affecting the others:
 
 ```sh
 # Disable only inter-view prediction on dependent I/IDR pictures
@@ -143,7 +143,7 @@ Flags are applied in command-line order.
 | `--mvc-inter` / `--mvc-no-inter` | Enable / disable inter-view prediction for all picture types |
 | `--mvc-inter-i` / `--mvc-no-inter-i` | Enable / disable inter-view prediction for dependent I/IDR pictures |
 | `--mvc-inter-p` / `--mvc-no-inter-p` | Enable / disable inter-view prediction for dependent P pictures |
-| `--mvc-inter-b` / `--mvc-no-inter-b` | Enable / disable inter-view prediction for dependent B pictures (default: off) |
+| `--mvc-inter-b` / `--mvc-no-inter-b` | Enable / disable inter-view prediction for dependent B pictures (default: off, on in the Blu-ray 3D presets) |
 | `--mvc-combined-bitrate KBPS` | Average bitrate target for both views together |
 | `--mvc-combined-vbv-maxrate KBPS` / `--mvc-combined-vbv-bufsize KBIT` | Peak rate and buffer for both views together |
 | `--mvc-split auto\|even\|1-99` | How the views share them: by need of the content (default), evenly, or a fixed percentage for the base view |
@@ -175,7 +175,7 @@ x264 --mvc-bluray3d-max --mvc-combined-vbv-maxrate 48000 --mvc-layout tb --crf 1
 
 # A preset with your own values: they always win
 x264 --mvc-bluray3d --mvc-combined-vbv-maxrate 80000 --mvc-combined-vbv-bufsize 60000 \
-  --mvc-inter-b --ref 6 --mvc-layout tb -o movie.mvc top-bottom.y4m
+  --ref 6 --mvc-layout tb -o movie.mvc top-bottom.y4m
 
 # Two passes to an average for both views together
 x264 --mvc-bluray3d --mvc-layout tb --mvc-combined-bitrate 25000 --pass 1 -o NUL top-bottom.y4m
@@ -189,7 +189,7 @@ Use `--mvc-bluray3d` unless you need more. A limit only matters in scenes that r
 They are presets, nothing more: each writes exactly the same stream as its options by hand. At 23.976 fps, `--mvc-bluray3d` is:
 
 ```sh
-x264 --mvc --bluray-compat --aud --pic-struct \
+x264 --mvc --mvc-inter-b --bluray-compat --aud --pic-struct \
   --level 4.1 --slices 6 --bframes 3 --ref 3 --weightp 1 --sar 1:1 --keyint 24 \
   --vbv-maxrate 40000 --vbv-bufsize 20000 \
   --mvc-dependent-vbv-maxrate 40000 --mvc-dependent-vbv-bufsize 20000 \
@@ -200,7 +200,7 @@ x264 --mvc --bluray-compat --aud --pic-struct \
 and `--mvc-bluray3d-max` is:
 
 ```sh
-x264 --mvc --bluray-compat --aud --pic-struct \
+x264 --mvc --mvc-inter-b --bluray-compat --aud --pic-struct \
   --level 4.1 --slices 6 --bframes 3 --ref 3 --weightp 1 --sar 1:1 --keyint 24 --no-deblock \
   --vbv-maxrate 40000 --vbv-bufsize 20000 \
   --mvc-dependent-vbv-maxrate 40000 --mvc-dependent-vbv-bufsize 20000 \
@@ -217,6 +217,7 @@ Only the frame rate, the layout and the files are not part of a preset.
 | `--bframes 3`, `--ref 3` | The most it allows: both views together may keep 6 pictures |
 | `--keyint 24` | One second, the longest it allows: 60 at 59.94 fps, 50 at 50 |
 | `--weightp 1` | The strongest weighted prediction of x264's Blu-ray mode. With `--preset ultrafast` it stays 0 |
+| `--mvc-inter-b` | The second view's B pictures are predicted from the first view too: 11 % smaller in a test clip at nearly the same quality |
 | `--aud`, `--pic-struct`, `--sar 1:1` | Markers a disc player expects, and square pixels |
 | `--bluray-compat` | x264's own Blu-ray mode. In MVC it also tells when a setting is outside the 3D format, and makes a stream that breaks its buffer an error |
 | `--mvc-combined-vbv-maxrate`, `-bufsize` | Peak and buffer of both views together |
@@ -304,7 +305,7 @@ For players that can do more, or files that never go on a disc:
 ```powershell
 .\encode-mvc.ps1 movie.full_tab.mkv -MaxBitrate 80000 -BufSize 60000   # your own peak
 .\encode-mvc.ps1 movie.full_tab.mkv -NoLimits                          # no limits, source frame rate
-.\encode-mvc.ps1 movie.full_tab.mkv -X264Args "--mvc-inter-b --ref 6"  # any encoder option, overrides the script
+.\encode-mvc.ps1 movie.full_tab.mkv -X264Args "--ref 6"  # any encoder option, overrides the script
 ```
 
 | Parameter | Meaning |

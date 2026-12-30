@@ -1584,7 +1584,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
 
     memset( &input_opt, 0, sizeof(cli_input_opt_t) );
     memset( &output_opt, 0, sizeof(cli_output_opt_t) );
-    opt->mvc.prediction_mask = 3;
+    opt->mvc.prediction_mask = opt->mvc.bluray3d ? 7 : 3;
     opt->mvc.bluray_compat = opt->mvc.empty_planes = 1;
     input_opt.bit_depth = 8;
     input_opt.input_range = input_opt.output_range = param->vui.b_fullrange = RANGE_AUTO;

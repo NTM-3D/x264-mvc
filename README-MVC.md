@@ -101,7 +101,8 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-rc-trace FILE` | Write the size of every picture pair and the buffer fill as CSV |
 | `--mvc-serial` | Code the views in turn instead of at the same time (diagnostics) |
 
-Inter-view prediction for I and P pictures is **enabled by default**; B pictures are optional (`--mvc-inter-b`). Flags are processed
+Inter-view prediction for I and P pictures is **enabled by default**; B pictures are optional (`--mvc-inter-b`) and
+on in the Blu-ray 3D presets. Flags are processed
 in their command-line order. The plain x264 `--frames` flag counts stereo
 **pairs** in MVC mode; `--fps` specifies the output rate of stereo pairs.
 Alternating-eye input halves the detected per-frame rate unless `--fps`
