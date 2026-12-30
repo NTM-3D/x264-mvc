@@ -377,6 +377,7 @@ if ($Output -eq 'iso') {
         $why = if ($t.codec_name -notin 'subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text', 'hdmv_pgs_subtitle') { "a disc cannot hold $($t.codec_name)" }
         elseif ($t.tags.title -match '(?<![a-z0-9])3D(?![a-z0-9])') { 'made for 3D files, it would show twice on a disc' }
         elseif ($pgsSize[[int]$t.index] -and $pgsSize[[int]$t.index] -ne "${canvasW}x$canvasH") { "images for $($pgsSize[[int]$t.index]), the disc has ${canvasW}x$canvasH" }
+        elseif ($subs.Count -eq 32) { 'a disc has room for 32' }
         if ($why) { Write-Warning "Subtitle track $label left out: $why." } else { $subs += [int]$t.index }
     }
 }
@@ -598,6 +599,15 @@ try {
     # Audio codecs a Blu-ray player accepts; anything else is converted to AC-3 at its maximum bitrate.
     $audioFilter = "aresample=48000,$(if ($slow) { 'asetrate=47952,' })aresample=48000:async=1:first_pts=0"
     $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_LPCM'
+    # Everything that has to be converted, read from the source in one go for each kind.
+    $retime = @(if ($slow) { $tracks | Where-Object { $_.Codec -match '^S_' -and ([int]$_.Id - 1) -in $subs } })
+    $convert = @($tracks | Where-Object { $_.Codec -match '^A_' -and ($slow -or ($_.Codec -notmatch "^($bdAudio)" -and -not ($_.Codec -eq 'A_MLP' -and $_.Type -eq 'TRUE-HD'))) })
+    $subArgs = @($retime | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") })
+    $audioArgs = @($convert | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-af', $audioFilter, '-c:a', 'ac3', '-b:a', '640k', '-ac', '6', (Join-Path $temp "audio_$($_.Id).ac3") })
+    $ErrorActionPreference = 'Continue'
+    if ($retime) { & $ffmpeg -v error -y -itsscale 1.001 -i $inputFull @subArgs 2>&1 | Out-Host }
+    if ($convert) { & $ffmpeg -v error -y -i $inputFull @audioArgs 2>&1 | Out-Host }
+    $ErrorActionPreference = $prevEap
     foreach ($t in $tracks) {
         if ($t.Type -eq 'H.264') { continue }
         if ($t.Codec -match '^V_') { continue }
@@ -610,12 +620,9 @@ try {
         }
         if ($t.Codec -match '^S_' -and $slow) {
             # Copied with its times stretched like the picture.
-            $subs = Join-Path $temp "subs_$($t.Id).mkv"
-            $ErrorActionPreference = 'Continue'
-            & $ffmpeg -v error -y -itsscale 1.001 -i $inputFull -map "0:$([int]$t.Id - 1)" -c copy $subs 2>&1 | Out-Host
-            $ErrorActionPreference = $prevEap
-            if (-not (Test-Path -LiteralPath $subs) -or (Get-Item -LiteralPath $subs).Length -eq 0) { $failed = $true; throw "Subtitle conversion failed for track $($t.Id). Files kept in $temp" }
-            $metaLines += "$($t.Codec), $($subs -replace '\\', '/'), track=1$lang"
+            $stretched = Join-Path $temp "subs_$($t.Id).mkv"
+            if (-not (Test-Path -LiteralPath $stretched) -or (Get-Item -LiteralPath $stretched).Length -eq 0) { $failed = $true; throw "Subtitle conversion failed for track $($t.Id). Files kept in $temp" }
+            $metaLines += "$($t.Codec), $($stretched -replace '\\', '/'), track=1$lang"
             continue
         }
         # tsMuxeR calls TrueHD A_MLP when the AC-3 part that a disc needs is missing, and A_AC3 when it is there.
@@ -637,9 +644,6 @@ try {
         }
         if ($t.Codec -match '^A_' -and ($slow -or $t.Codec -notmatch "^($bdAudio)")) {
             $ac3 = Join-Path $temp "audio_$($t.Id).ac3"
-            $ErrorActionPreference = 'Continue'
-            & $ffmpeg -v error -y -i $inputFull -map "0:$([int]$t.Id - 1)" -af $audioFilter -c:a ac3 -b:a 640k -ac 6 $ac3 2>&1 | Out-Host
-            $ErrorActionPreference = $prevEap
             if (-not (Test-Path -LiteralPath $ac3) -or (Get-Item -LiteralPath $ac3).Length -eq 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
             Write-Host "Converted audio track $($t.Id) ($($t.Codec)) to AC-3$(if ($slow) { ', 0.1 % slower to match the picture' })"
             $metaLines += "A_AC3, $($ac3 -replace '\\', '/')$lang"
