@@ -1,0 +1,110 @@
+--- a/tsMuxer/tsMuxer.cpp
++++ b/tsMuxer/tsMuxer.cpp
+@@ -40,6 +40,7 @@
+ 
+ static constexpr int64_t M_PCR_DELTA = 7000;
+ static constexpr int64_t SIT_INTERVAL = 76900;
++static constexpr int64_t INTERLEAVED_PCR_BITS = 1000000;
+ static constexpr int64_t M_CBR_PCR_DELTA = 7000;
+ 
+ static constexpr int64_t DEFAULT_VBV_BUFFER_LEN = 500;  // default 500 ms vbv buffer
+@@ -2655,7 +2656,10 @@
+         finishFileBlock(avPacket.pts, newPCR, false);  // interleave SSIF here
+     }
+     else if (!(m_inplacePending && m_midPesPCR) &&
+-             (newPCR - m_lastPCR >= m_pcr_delta || (newPES && (m_cbrBitrate == -1 || m_maxBitrate != -1) &&
++             (newPCR - m_lastPCR >= m_pcr_delta ||
++              (m_interliaveBlockSize > 0 && newPES && avPacket.stream_index == m_mainStreamIndex &&
++               (m_maxBitrate != -1 || newPCR > m_lastPCR)) ||
++              (newPES && (m_cbrBitrate == -1 || m_maxBitrate != -1) &&
+                                                     newPCR > m_lastPCR && nextPCRChanceTooLate(tsIndex, avPacket.dts))))
+     {
+         if (m_interliaveBlockSize == 0 || avPacket.stream_index == m_mainStreamIndex)
+@@ -2821,6 +2825,9 @@
+         return false;
+     if (static_cast<int64_t>(std::ceil(static_cast<double>(m_pcrBits) * 90000.0 / m_maxBitrate)) >= m_pcr_delta)
+         return true;
++    // 3D: both views share the read rate, so the data of one may take several times longer to arrive
++    if (m_interliaveBlockSize > 0 && m_pcrBits >= INTERLEAVED_PCR_BITS)
++        return true;
+     // the next PCR comes within PCR_MAX_INTERVAL of the last one, and writePATPMT decides on it so
+     const int64_t nextPCR = m_lastPCR + PCR_MAX_INTERVAL;
+     const bool pmtDue = nextPCR - m_lastPMTPCR >= m_patPmtDelta;
+--- a/tsMuxer/combinedH264Demuxer.cpp
++++ b/tsMuxer/combinedH264Demuxer.cpp
+@@ -173,7 +173,17 @@
+     }
+     uint8_t* curNal = data;
+ 
+-    uint8_t* nextNal = NALUnit::findNALWithStartCode(curNal + 3, dataEnd, true);
++    // A start code may be split between two blocks. Zeros at the end of this one that could begin it wait for the next.
++    // Otherwise they go to the current view, and the unit after them is not recognized and follows them there.
++    uint8_t* const blockEnd = dataEnd;
++    if (m_lastReadRez != BufferedReader::DATA_EOF)
++        while (dataEnd > data && blockEnd - dataEnd < 3 && dataEnd[-1] == 0) --dataEnd;
++
++    // a block that continues a unit may have the next start code in its first bytes
++    const auto findNext = [&dataEnd](uint8_t* pos)
++    { return NALUnit::findNALWithStartCode(getPrefixLen(pos, dataEnd) != 0 ? pos + 3 : pos, dataEnd, true); };
++
++    uint8_t* nextNal = findNext(curNal);
+     while (curNal < dataEnd - 4)
+     {
+         const int prefixLen = getPrefixLen(curNal, dataEnd);
+@@ -182,9 +192,9 @@
+             m_state = detectStreamByNal(curNal + prefixLen, nextNal);
+             if (m_state == ReadState::NeedMoreData)
+             {
+-                if (dataEnd - curNal < MAX_TMP_BUFFER_SIZE)
++                if (blockEnd - curNal < MAX_TMP_BUFFER_SIZE)
+                 {
+-                    m_tmpBuffer.append(curNal, dataEnd - curNal);
++                    m_tmpBuffer.append(curNal, blockEnd - curNal);
+                     return 0;
+                 }
+                 // some error in a stream, just ignore
+@@ -201,10 +211,10 @@
+         else
+             addDataToSecondary(curNal, nextNal, demuxedData, discardSize);
+         curNal = nextNal;
+-        nextNal = NALUnit::findNALWithStartCode(curNal + 3, dataEnd, true);
++        nextNal = findNext(curNal);
+     }
+ 
+-    if (curNal < dataEnd)
++    if (curNal < blockEnd)
+     {
+         if (m_lastReadRez == BufferedReader::DATA_EOF)
+         {
+@@ -215,7 +225,7 @@
+         }
+         else
+         {
+-            m_tmpBuffer.append(curNal, dataEnd - curNal);
++            m_tmpBuffer.append(curNal, blockEnd - curNal);
+         }
+     }
+ 
+--- a/tsMuxer/h264StreamReader.cpp
++++ b/tsMuxer/h264StreamReader.cpp
+@@ -1623,7 +1623,10 @@
+         const auto type = static_cast<NALUnit::NALType>(*nal & 0x1f);
+         if (type == NALUnit::NALType::nuSliceIDR)
+             return depth;
+-        if (type != NALUnit::NALType::nuSliceNonIDR && type != NALUnit::NALType::nuSliceA)
++        // The slices of a dependent MVC view are all of type 20. Without them none of its pictures was found, and it was
++        // read 32 MiB ahead: minutes of still pictures, while the base view piled up past MAX_DEMUX_BUFFER_SIZE.
++        if (type != NALUnit::NALType::nuSliceNonIDR && type != NALUnit::NALType::nuSliceA &&
++            type != NALUnit::NALType::nuSliceExt)
+             continue;
+         SliceUnit slice;
+         const int rez = deserializeSliceHeader(slice, nal, m_bufEnd, &poc1);
+@@ -1633,6 +1636,8 @@
+             return depth;
+         if (slice.first_mb_in_slice != 0)
+             continue;
++        if (slice.isIDR())
++            return depth;
+         if (slice.m_field_pic_flag || slice.memory_management_control_operation == 5)
+             return depth;
+         const int lsb = static_cast<int>(slice.pic_order_cnt_lsb);

@@ -153,26 +153,46 @@ public static class Bd3dPacer
             long single = (long)Math.Ceiling(27e6 * 1504 / (clipKbps * 1000));
             long[] own = new long[] { single, single };
             const long far = long.MaxValue / 4;
-            long[] next = new long[] { far, far }, clock = new long[] { far, far };
-            long[] latest = new long[2], urgent = new long[2];
-            int[] left = new int[] { count[0] - 1, count[1] - 1 };
-            int[] mark = new int[] { clocks[0].Count - 1, clocks[1].Count - 1 };
-            long now = far;
-            while (left[0] >= 0 || left[1] >= 0)
+            // A packet that the muxer wrote after it was due, as a subtitle now and then, takes all packets before it along
+            // and leaves a time without clock references behind. The clock references after it then come earlier, one
+            // each ClockDistance, and everything is scheduled again: that only ever moves packets to an earlier time.
+            for (int pass = 0; pass < 20; pass++)
             {
+                r.Packets = 0;
+                long[] next = new long[] { far, far }, clock = new long[] { far, far };
+                long[] latest = new long[2], urgent = new long[2];
+                int[] left = new int[] { count[0] - 1, count[1] - 1 };
+                int[] mark = new int[] { clocks[0].Count - 1, clocks[1].Count - 1 };
+                long now = far;
+                while (left[0] >= 0 || left[1] >= 0)
+                {
+                    for (int c = 0; c < 2; c++)
+                    {
+                        int n = left[c];
+                        latest[c] = n < 0 ? long.MinValue : Math.Min(time[c][n], next[c] - own[c]);
+                        int toClock = mark[c] >= 0 && n >= 0 ? n - clocks[c][mark[c]] : 0;
+                        urgent[c] = n < 0 ? long.MinValue : clock[c] - ClockDistance + toClock * own[c];
+                    }
+                    long slot = Math.Min(now - gap, Math.Max(latest[0], latest[1]));
+                    int pick = latest[0] < slot ? 1 : latest[1] < slot ? 0 : urgent[0] >= urgent[1] ? 0 : 1;
+                    int k = left[pick]--;
+                    time[pick][k] = next[pick] = now = slot;
+                    if (mark[pick] >= 0 && clocks[pick][mark[pick]] == k) { clock[pick] = slot; mark[pick]--; }
+                    r.Packets++;
+                }
+
+                bool hole = false;
                 for (int c = 0; c < 2; c++)
                 {
-                    int n = left[c];
-                    latest[c] = n < 0 ? long.MinValue : Math.Min(time[c][n], next[c] - own[c]);
-                    int toClock = mark[c] >= 0 && n >= 0 ? n - clocks[c][mark[c]] : 0;
-                    urgent[c] = n < 0 ? long.MinValue : clock[c] - ClockDistance + toClock * own[c];
+                    for (int i = 1; i < clocks[c].Count; i++)
+                    {
+                        long limit = time[c][clocks[c][i - 1]] + ClockDistance;
+                        if (time[c][clocks[c][i]] <= limit) continue;
+                        time[c][clocks[c][i]] = limit;
+                        hole = true;
+                    }
                 }
-                long slot = Math.Min(now - gap, Math.Max(latest[0], latest[1]));
-                int pick = latest[0] < slot ? 1 : latest[1] < slot ? 0 : urgent[0] >= urgent[1] ? 0 : 1;
-                int k = left[pick]--;
-                time[pick][k] = next[pick] = now = slot;
-                if (mark[pick] >= 0 && clocks[pick][mark[pick]] == k) { clock[pick] = slot; mark[pick]--; }
-                r.Packets++;
+                if (!hole) break;
             }
 
             r.StartShiftMs = Math.Max(first[0] - time[0][0], first[1] - time[1][0]) / 27000.0;

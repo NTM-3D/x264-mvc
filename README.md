@@ -356,7 +356,13 @@ What it does besides calling the encoder:
 - **Subtitles:** text (drawn as pictures by tsMuxeR) and image subtitles (PGS) of the size of the disc picture go on 3D plane 0 with the depth of `-SubDepth`; without it the script asks before it starts. Positive is in front of the screen, in pixels per eye. What cannot work on a disc is left out, and the script says which tracks and why: images of another size, such as 3840x2160, tracks drawn for both eyes (`3D` in their title), formats a disc does not have, and everything after the first 32 tracks, the most a disc can hold.
 - **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`). It also measures how much video a player has to store ahead, and warns above the 30 Mbit it must have room for.
 
-**tsMuxeR and the clock references:** levelling the read rate needs a tsMuxeR built with `tools/tsmuxer-3d-clock.patch` (for 4.0.0). The releases, up to and including 4.1.0-rc1, write valid files on their own, but too few clock references to stay within the allowed 100 ms once packets move. The script therefore downloads a patched build from this project's v2.0.0 release, or uses your own from `downloaded-tools\tsMuxeR-3d-clock`. With `-TsMuxer` you can name another one; check its discs with the checker below. The change has been [proposed to tsMuxeR](https://github.com/teaching-droid/tsMuxer/issues/84).
+**The patched tsMuxeR:** `tools/tsmuxer-3d.patch` (for 4.0.0) fixes three things in tsMuxeR:
+
+- A start code split between two read blocks was missed, and the slice after it went to the wrong view. This happens a few times in a full film.
+- The dependent view was always read 32 MiB ahead. With long still credits the base view then piled up until tsMuxeR stopped with "Reading buffer overflow".
+- Clock references were too far apart to stay within the allowed 100 ms once the read rate is levelled ([proposed to tsMuxeR](https://github.com/teaching-droid/tsMuxer/issues/84)).
+
+The tsMuxeR releases, up to and including 4.1.0-rc1, have these problems. The script therefore downloads a patched build from this project's v2.1.0 release, or uses your own from `downloaded-tools\tsMuxeR-3d`. With `-TsMuxer` you can name another one; check its discs with the checker below.
 
 ## The checker: `tools/check-bd3d.py`
 

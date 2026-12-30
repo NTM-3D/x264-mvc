@@ -262,12 +262,13 @@ if (-not $ffmpeg -or -not $ffprobe) {
     $ffprobe = Join-Path (Split-Path -Parent $ffmpeg) 'ffprobe.exe'
 }
 if ($Output -eq 'iso') {
-    # tsMuxeR 4.0.0 built with tools/tsmuxer-3d-clock.patch. It writes the clock references of a 3D disc close enough
-    # together for any split of the read rate; the tsMuxeR releases leave gaps above 100 ms once packets are moved.
-    $clockMuxer = Join-Path $root 'downloaded-tools\tsMuxeR-3d-clock\tsMuxeR.exe'
+    # tsMuxeR 4.0.0 built with tools/tsmuxer-3d.patch. It writes the clock references of a 3D disc close enough together
+    # for any split of the read rate, and builds full films, where the tsMuxeR releases can stop with "Reading buffer
+    # overflow" or put a slice into the wrong view.
+    $clockMuxer = Join-Path $root 'downloaded-tools\tsMuxeR-3d\tsMuxeR.exe'
     $tsmuxer = if ($TsMuxer) { $TsMuxer }
     elseif (Test-Path -LiteralPath $clockMuxer) { $clockMuxer }
-    else { Get-ReleaseTool 'NTM-3D/x264-mvc' '^tsMuxeR-3d-clock-win64\.zip$' 'tsMuxeR.exe' 'v2.0.0' }
+    else { Get-ReleaseTool 'NTM-3D/x264-mvc' '^tsMuxeR-3d-win64\.zip$' 'tsMuxeR.exe' 'v2.1.0' }
     if (-not (Test-Path -LiteralPath $tsmuxer)) { throw "tsMuxeR.exe not found at '$tsmuxer'." }
 }
 
