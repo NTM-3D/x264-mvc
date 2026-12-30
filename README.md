@@ -102,6 +102,20 @@ x264 --mvc --mvc-layout tb --mvc-swap-eyes -o stereo.264 right-left.y4m
 
 For alternating-frame input, the inferred output frame rate is half the input rate unless you specify `--fps`. In MVC mode, stock `--frames` and `--seek` count **stereo pairs**, not individual eye frames.
 
+### Full and half size input
+
+The encoder takes **full-size** input directly and never scales:
+
+| Input | `--mvc-layout` | Each eye in the output |
+| --- | --- | --- |
+| Full side by side, 3840x1080 | `sbs` | 1920x1080 |
+| Full top/bottom, 1920x2160 | `tb` | 1920x1080 |
+| Alternating pictures or two files, 1920x1080 | `frames`, `separate` | 1920x1080 |
+| Half side by side, 1920x1080 | `sbs` | 960x1080, squeezed |
+| Half top/bottom, 1920x1080 | `tb` | 1920x540, squeezed |
+
+Half-size video has to be stretched to full size first, for example with ffmpeg; the script does that by itself.
+
 ### Inter-view prediction controls
 
 Inter-view prediction is enabled by default for I and P pictures; `--mvc-inter-b` adds B pictures. Disable a particular picture type without affecting the others:
@@ -120,7 +134,7 @@ Flags are applied in command-line order.
 | Option | Description |
 | --- | --- |
 | `--mvc` | Enable stereoscopic MVC encoding |
-| `--mvc-layout sbs\|tb\|frames\|separate` | Select stereo input format (default: `sbs`) |
+| `--mvc-layout sbs\|tb\|frames\|separate` | Select stereo input format (default: `sbs`). Each eye keeps the size it has in the input, see [full and half size](#full-and-half-size-input) |
 | `--mvc-right FILE` | Second-eye input for the `separate` layout |
 | `--mvc-swap-eyes` | The input has the right eye first (left or top half, first picture, or first file): exchange the eyes, so that the output has the left eye first as usual |
 | `--mvc-no-bluray-compat` | Write plain Annex H. By default every MVC stream has the structure Blu-ray 3D asks for, which other decoders read as well: timing messages for the second view, and no prefix NAL units |
@@ -170,7 +184,9 @@ x264 --mvc-bluray3d --mvc-layout tb --mvc-combined-bitrate 25000 --pass 2 -o mov
 
 Use `--mvc-bluray3d` unless you need more. A limit only matters in scenes that reach it: at ordinary quality settings both presets spend about the same, and the disc preset then looks slightly better because it keeps deblocking.
 
-They are presets, nothing more: `--mvc-bluray3d` writes exactly the same stream as these options by hand (at 23.976 fps):
+#### What each preset sets
+
+They are presets, nothing more: each writes exactly the same stream as its options by hand. At 23.976 fps, `--mvc-bluray3d` is:
 
 ```sh
 x264 --mvc --bluray-compat --aud --pic-struct \
@@ -181,7 +197,32 @@ x264 --mvc --bluray-compat --aud --pic-struct \
   --fps 24000/1001 --mvc-layout tb --preset slower --crf 18 -o movie.mvc top-bottom.y4m
 ```
 
-`--mvc-bluray3d-max` has `--mvc-combined-vbv-maxrate 60000` and `--no-deblock` instead. `--keyint` is one second: 60 at 59.94 fps, 50 at 50. With `--preset ultrafast`, `--weightp` stays 0. `--bluray-compat` also tells when a setting is outside the 3D format, and makes a stream that breaks its buffer an error.
+and `--mvc-bluray3d-max` is:
+
+```sh
+x264 --mvc --bluray-compat --aud --pic-struct \
+  --level 4.1 --slices 6 --bframes 3 --ref 3 --weightp 1 --sar 1:1 --keyint 24 --no-deblock \
+  --vbv-maxrate 40000 --vbv-bufsize 20000 \
+  --mvc-dependent-vbv-maxrate 40000 --mvc-dependent-vbv-bufsize 20000 \
+  --mvc-combined-vbv-maxrate 60000 --mvc-combined-vbv-bufsize 20000 \
+  --fps 24000/1001 --mvc-layout tb --preset slower --crf 18 -o movie.mvc top-bottom.y4m
+```
+
+The last line of each is yours: input, layout, frame rate, speed and quality are not part of a preset.
+
+| Option | Why |
+| --- | --- |
+| `--level 4.1`, `--slices 6` | Required by the format |
+| `--bframes 3`, `--ref 3` | The most it allows: both views together may keep 6 pictures |
+| `--keyint 24` | One second, the longest it allows: 60 at 59.94 fps, 50 at 50 |
+| `--weightp 1` | The strongest weighted prediction of x264's Blu-ray mode. With `--preset ultrafast` it stays 0 |
+| `--aud`, `--pic-struct`, `--sar 1:1` | Markers a disc player expects, and square pixels |
+| `--bluray-compat` | x264's own Blu-ray mode. In MVC it also tells when a setting is outside the 3D format, and makes a stream that breaks its buffer an error |
+| `--mvc-combined-vbv-maxrate`, `-bufsize` | Peak and buffer of both views together |
+| `--vbv-maxrate`, `--mvc-dependent-vbv-maxrate` and their `-bufsize` | The most one view may take of that |
+| `--no-deblock` | Required above 48000 kb/s |
+
+The presets leave quality to `--preset` and `--crf` (or `--mvc-combined-bitrate`), as x264 does. Without them you get x264's defaults, `medium` and 23; for a disc use `--preset slower --crf 18` or a lower CRF. The limits only cut in where a scene would exceed them.
 
 Every option given explicitly overrides a preset, with a warning when the result leaves the format. Without a preset nothing is limited.
 

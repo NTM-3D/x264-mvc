@@ -80,7 +80,7 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | Flag | Meaning |
 | --- | --- |
 | `--mvc` | Enable two-view MVC (otherwise stock x264 2D) |
-| `--mvc-layout sbs\|tb\|frames\|separate` | Select input arrangement (default `sbs`) |
+| `--mvc-layout sbs\|tb\|frames\|separate` | Select input arrangement (default `sbs`). Full size; half-size input is not stretched |
 | `--mvc-right FILE` | Right-eye input for `separate` |
 | `--mvc-swap-eyes` | The input has the right eye first: exchange the eyes |
 | `--mvc-dependent FILE` | Split dependent MVC NAL units into their own file |
@@ -88,8 +88,8 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-inter-i`, `--mvc-no-inter-i` | Enable/disable inter-view prediction for dependent I/IDR |
 | `--mvc-inter-p`, `--mvc-no-inter-p` | Enable/disable prediction for dependent P |
 | `--mvc-inter-b`, `--mvc-no-inter-b` | Enable/disable prediction for dependent B |
-| `--mvc-bluray3d` | Preset for Blu-ray 3D discs read at 48 Mb/s |
-| `--mvc-bluray3d-max` | Preset with the most the Blu-ray 3D format allows (64 Mb/s) |
+| `--mvc-bluray3d` | Preset for Blu-ray 3D discs read at 48 Mb/s. [All settings it stands for](README.md#what-each-preset-sets) |
+| `--mvc-bluray3d-max` | Preset with the most the Blu-ray 3D format allows (64 Mb/s). [All settings](README.md#what-each-preset-sets) |
 | `--mvc-no-bluray-compat` | Write plain Annex H instead of the stream structure of Blu-ray 3D |
 | `--mvc-no-empty-planes` | Leave out the 3D planes unless one has a depth |
 | `--mvc-plane PLANES:DEPTH` | Fixed depth of 3D planes, or a sweep with `PLANES:MIN:MAX:INTERVAL`. [All options for depths](README.md#3d-planes-subtitles-in-depth) |
