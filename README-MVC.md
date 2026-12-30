@@ -82,6 +82,7 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc` | Enable two-view MVC (otherwise stock x264 2D) |
 | `--mvc-layout sbs\|tb\|frames\|separate` | Select input arrangement (default `sbs`) |
 | `--mvc-right FILE` | Right-eye input for `separate` |
+| `--mvc-swap-eyes` | The input has the right eye first: exchange the eyes |
 | `--mvc-dependent FILE` | Split dependent MVC NAL units into their own file |
 | `--mvc-inter`, `--mvc-no-inter` | Enable/disable all inter-view prediction |
 | `--mvc-inter-i`, `--mvc-no-inter-i` | Enable/disable inter-view prediction for dependent I/IDR |
@@ -89,6 +90,9 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-inter-b`, `--mvc-no-inter-b` | Enable/disable prediction for dependent B |
 | `--mvc-bluray3d` | Preset for Blu-ray 3D discs read at 48 Mb/s |
 | `--mvc-bluray3d-max` | Preset with the most the Blu-ray 3D format allows (64 Mb/s) |
+| `--mvc-no-bluray-compat` | Write plain Annex H instead of the stream structure of Blu-ray 3D |
+| `--mvc-no-empty-planes` | Leave out the 3D planes unless one has a depth |
+| `--mvc-plane PLANES:DEPTH` | Fixed depth of 3D planes, or a sweep with `PLANES:MIN:MAX:INTERVAL`. [All options for depths](README.md#3d-planes-subtitles-in-depth) |
 | `--mvc-combined-bitrate KBPS` | Average bitrate for both views together |
 | `--mvc-combined-vbv-maxrate KBPS`, `--mvc-combined-vbv-bufsize KBIT` | Peak and buffer for both views together |
 | `--mvc-split auto\|even\|1-99` | How the views share them (default `auto`: by need) |
