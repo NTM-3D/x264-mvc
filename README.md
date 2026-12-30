@@ -95,6 +95,11 @@ x264 --mvc --mvc-layout separate --mvc-right right.y4m \
   -o stereo.264 left.y4m
 ```
 
+```sh
+# Right eye first, here on top: the output still has the usual order
+x264 --mvc --mvc-layout tb --mvc-swap-eyes -o stereo.264 right-left.y4m
+```
+
 For alternating-frame input, the inferred output frame rate is half the input rate unless you specify `--fps`. In MVC mode, stock `--frames` and `--seek` count **stereo pairs**, not individual eye frames.
 
 ### Inter-view prediction controls
@@ -117,6 +122,9 @@ Flags are applied in command-line order.
 | `--mvc` | Enable stereoscopic MVC encoding |
 | `--mvc-layout sbs\|tb\|frames\|separate` | Select stereo input format (default: `sbs`) |
 | `--mvc-right FILE` | Second-eye input for the `separate` layout |
+| `--mvc-swap-eyes` | The input has the right eye first (left or top half, first picture, or first file): exchange the eyes, so that the output has the left eye first as usual |
+| `--mvc-no-bluray-compat` | Write plain Annex H. By default every MVC stream has the structure Blu-ray 3D asks for, which other decoders read as well: timing messages for the second view, and no prefix NAL units |
+| `--mvc-no-empty-planes` | Leave out the [3D planes](#3d-planes-subtitles-in-depth) unless one has a depth |
 | `--mvc-dependent FILE` | Write dependent-view MVC NAL units to a separate file |
 | `--mvc-inter` / `--mvc-no-inter` | Enable / disable inter-view prediction for all picture types |
 | `--mvc-inter-i` / `--mvc-no-inter-i` | Enable / disable inter-view prediction for dependent I/IDR pictures |
@@ -162,7 +170,20 @@ x264 --mvc-bluray3d --mvc-layout tb --mvc-combined-bitrate 25000 --pass 2 -o mov
 
 Use `--mvc-bluray3d` unless you need more. A limit only matters in scenes that reach it: at ordinary quality settings both presets spend about the same, and the disc preset then looks slightly better because it keeps deblocking.
 
-They are presets, nothing more. Every option given explicitly overrides them, with a warning when the result leaves the format. Without a preset nothing is limited.
+They are presets, nothing more: `--mvc-bluray3d` writes exactly the same stream as these options by hand (at 23.976 fps):
+
+```sh
+x264 --mvc --bluray-compat --aud --pic-struct \
+  --level 4.1 --slices 6 --bframes 3 --ref 3 --weightp 1 --sar 1:1 --keyint 24 \
+  --vbv-maxrate 40000 --vbv-bufsize 20000 \
+  --mvc-dependent-vbv-maxrate 40000 --mvc-dependent-vbv-bufsize 20000 \
+  --mvc-combined-vbv-maxrate 40000 --mvc-combined-vbv-bufsize 20000 \
+  --fps 24000/1001 --mvc-layout tb --preset slower --crf 18 -o movie.mvc top-bottom.y4m
+```
+
+`--mvc-bluray3d-max` has `--mvc-combined-vbv-maxrate 60000` and `--no-deblock` instead. `--keyint` is one second: 60 at 59.94 fps, 50 at 50. With `--preset ultrafast`, `--weightp` stays 0. `--bluray-compat` also tells when a setting is outside the 3D format, and makes a stream that breaks its buffer an error.
+
+Every option given explicitly overrides a preset, with a warning when the result leaves the format. Without a preset nothing is limited.
 
 Only the total is limited. Each view gets what its content needs at that moment; `--mvc-split even` or `--mvc-split 60` fixes the shares instead.
 
@@ -170,7 +191,7 @@ The values follow the public [BDA white paper 2.B, July 2011](https://web.archiv
 
 ### 3D planes: subtitles in depth
 
-A Blu-ray 3D player moves subtitles and menus towards the viewer or away by the depth of a **3D plane**, one value for every picture. These options write the depths while encoding, so nothing has to be changed afterwards. They work with any MVC settings, with or without a preset. As soon as one is used, all 32 planes are written; those without a depth are empty. The presets always write them, so that depths can still be set later. The options take the same values and files as [3DPlaneForge](https://github.com/NTM-3D/3DPlaneForge) and give the same result.
+A Blu-ray 3D player moves subtitles and menus towards the viewer or away by the depth of a **3D plane**, one value for every picture. These options write the depths while encoding, so nothing has to be changed afterwards. They work with any MVC settings, with or without a preset. All 32 planes are always written; those without a depth are empty, so that it can still be set later. That costs about 6 kb/s; `--mvc-no-empty-planes` leaves them out. The options take the same values and files as [3DPlaneForge](https://github.com/NTM-3D/3DPlaneForge) and give the same result.
 
 | Option | Meaning |
 | --- | --- |
@@ -232,7 +253,9 @@ For players that can do more, or files that never go on a disc:
 | `-DiscRate` | Read rate of everything together in kb/s; replaces that of the target |
 | `-Split auto\|even\|1-99` | How the eyes share the peak |
 | `-Crf`, `-TargetBitrate`, `-TwoPass`, `-Preset` | Quality or average bitrate, as in x264 |
-| `-Format`, `-IgnoreSar` | 3D layout, when the file name does not tell (it knows `full_tb`, `half_tab`, `fsbs` and similar; a plain `tb`, `tab` or `sbs` means half); ignore the source's pixel aspect |
+| `-Format` | 3D layout, when the file name does not tell, see below |
+| `-SwapEyes` | The input has the right eye first. Set by itself when the file name says `rl`; `-SwapEyes:$false` keeps the order |
+| `-IgnoreSar` | Ignore the source's pixel aspect |
 | `-EyeHeight 1080\|720`, `-Fps` | Picture size per eye and frame rate |
 | `-HighFps 720p\|drop\|blend` | What to do with a source of more than 24 fps, see below; without it the script asks |
 | `-Output iso\|mvc`, `-OutDir`, `-Name` | What to write and where |
@@ -240,6 +263,16 @@ For players that can do more, or files that never go on a disc:
 | `-X264`, `-FfmpegDir`, `-TsMuxer`, `-KeepTemp` | Use these tools instead of the ones found or downloaded; keep the temporary files |
 
 `Get-Help .\encode-mvc.ps1 -Detailed` describes all of them.
+
+**The 3D layout comes from the file name**, with the names [Oku3D](https://oku3d.com/help/#filename-patterns) uses for these layouts. `_`, `-`, `.` and space mean the same, and case does not matter:
+
+| In the name | Layout |
+| --- | --- |
+| `sbs`, `3d`, `hsbs`, `h_sbs`, `half_sbs`, `half_2x1` | Side by side, half |
+| `fsbs`, `full_sbs`, `2x1` | Side by side, full |
+| `tab`, `tb`, `ou`, `htab`, `h_tab`, `htb`, `hou`, `half_tab`, `half_tb`, `half_ou`, `half_1x2` | Top/bottom, half |
+| `ftab`, `ftb`, `fou`, `full_tab`, `full_tb`, `full_ou`, `1x2` | Top/bottom, full |
+| `lr`, `rl` | Which eye is first. `rl` is put in the usual order. At the end of a name without a layout it means half side by side |
 
 What it does besides calling the encoder:
 

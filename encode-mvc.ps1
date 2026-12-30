@@ -3,17 +3,22 @@
   Encode a 3D video (SBS/TAB) to Blu-ray 3D (H.264 MVC) using x264-mvc, ffmpeg and tsMuxeR.
 
 .DESCRIPTION
-  The 3D layout is read from the input file name (the markers of NTM-3D/mpv-android, and those with TB):
-    Half SBS: hsbs, half-sbs, half_sbs, sbs-half, sbs_half, half_2x1
-    Half TAB: htab, htb, half-tab, half_tab, tab-half, tab_half, half-tb, half_tb, tb-half, tb_half, half_1x2, half-ou, half_ou, half-overunder
-    Full SBS: fsbs, full-sbs, full_sbs, sbs-full, sbs_full, 2x1, full_2x1
-    Full TAB: ftab, ftb, full-tab, full_tab, tab-full, tab_full, full-tb, full_tb, tb-full, tb_full, 1x2, full_1x2, full-ou, full_ou, full-overunder
-    Generic : 3d, sbs -> Half SBS;  tab, ou, overunder, over-under, over_under, topbottom, top-bottom, top_bottom, tb -> Half TAB
+  The 3D layout is read from the input file name (the names of Oku3D and NTM-3D/mpv-android). '_', '-', '.' and
+  space mean the same:
+    Half SBS: sbs, 3d, hsbs, h_sbs, half_sbs, sbs_half, half_2x1
+    Full SBS: fsbs, full_sbs, sbs_full, 2x1, full_2x1
+    Half TAB: tab, tb, ou, overunder, over_under, topbottom, top_bottom, htab, htb, hou, h_tab, h_tb, h_ou,
+              half_tab, half_tb, half_ou, half_overunder, half_1x2, tab_half, tb_half
+    Full TAB: ftab, ftb, fou, full_tab, full_tb, full_ou, full_overunder, full_1x2, 1x2, tab_full, tb_full
+    Eyes    : lr, rl -> which eye is first; rl is put in the usual order. At the end of a name without a layout: half SBS
   Any aspect ratio is supported: each eye is scaled to fit the Blu-ray eye frame (1920x1080 or
   1280x720) with the correct display aspect ratio and padded with black bars.
 
 .PARAMETER Format
   Override the file name detection: fsbs, hsbs, ftab, htab (also sbs, tb, htb, ftb, frames).
+.PARAMETER SwapEyes
+  The input has the right eye first (left or top half, or first picture): exchange the eyes, so that the output has the
+  usual order. Set by itself when the file name says rl; -SwapEyes:$false keeps the order of the input.
 .PARAMETER Output
   iso (default, needs tsMuxeR) or mvc (raw Annex B MVC stream).
 .PARAMETER Name
@@ -45,6 +50,7 @@ param(
     [string]$InputFile,
 
     [string]$Format = '',
+    [switch]$SwapEyes,
     [ValidateSet('iso', 'mvc')][string]$Output = 'iso',
     [string]$OutDir = '',
     [string]$Name = '',
@@ -72,10 +78,10 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if (-not $InputFile) {
-    Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-Output iso|mvc] [-OutDir dir]'
+    Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-SwapEyes] [-Output iso|mvc] [-OutDir dir]'
     Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
-    Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB.mp4) unless -Format is given.'
+    Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB_RL.mp4) unless -Format is given.'
     exit
 }
 
@@ -92,14 +98,15 @@ $root = $PSScriptRoot
 if (-not $root) { $root = (Get-Location).Path }
 
 function Resolve-Format([string]$text) {
-    $t = $text.ToLower()
-    $has = { param($p) $t -match "(?<![a-z0-9])($p)(?![a-z0-9])" }
-    if (& $has 'hsbs|half[-_]sbs|sbs[-_]half|half[-_]2x1') { return @{ Layout = 'sbs'; Full = $false } }
-    if (& $has 'htab|htb|half[-_]tab|tab[-_]half|half[-_]tb|tb[-_]half|half[-_]1x2|half[-_]ou|half[-_]overunder') { return @{ Layout = 'tb'; Full = $false } }
-    if (& $has 'fsbs|full[-_]sbs|sbs[-_]full|full[-_]2x1|2x1') { return @{ Layout = 'sbs'; Full = $true } }
-    if (& $has 'ftab|ftb|full[-_]tab|tab[-_]full|full[-_]tb|tb[-_]full|full[-_]1x2|full[-_]ou|full[-_]overunder|1x2') { return @{ Layout = 'tb'; Full = $true } }
-    if (& $has 'tab|ou|overunder|over[-_]under|topbottom|top[-_]bottom|tb') { return @{ Layout = 'tb'; Full = $false } }
-    if (& $has 'sbs|3d') { return @{ Layout = 'sbs'; Full = $false } }
+    # '_' stands for any separator.
+    $has = { param($p) $text -match "(?<![a-z0-9])($($p -replace '_', '[-_. ]'))(?![a-z0-9])" }
+    if (& $has 'hsbs|h_sbs|half_sbs|sbs_half|half_2x1') { return @{ Layout = 'sbs'; Full = $false } }
+    elseif (& $has 'h_?(tab|tb|ou)|half_(tab|tb|ou|1x2|overunder)|(tab|tb|ou)_half') { return @{ Layout = 'tb'; Full = $false } }
+    elseif (& $has 'fsbs|full_sbs|sbs_full|2x1') { return @{ Layout = 'sbs'; Full = $true } }
+    elseif (& $has 'f(tab|tb|ou)|full_(tab|tb|ou|overunder)|(tab|tb|ou)_full|1x2') { return @{ Layout = 'tb'; Full = $true } }
+    elseif (& $has 'tab|tb|ou|overunder|over_under|topbottom|top_bottom') { return @{ Layout = 'tb'; Full = $false } }
+    elseif (& $has 'sbs|3d') { return @{ Layout = 'sbs'; Full = $false } }
+    elseif ($text -match '[-_. ](lr|rl)$') { return @{ Layout = 'sbs'; Full = $false } }
     return $null
 }
 
@@ -235,6 +242,8 @@ $vs = $probe.streams | Select-Object -First 1
 if (-not $vs -or -not $vs.width -or -not $vs.height) { throw 'No video stream found in input.' }
 $srcW = [int]$vs.width
 $srcH = [int]$vs.height
+if (-not $PSBoundParameters.ContainsKey('SwapEyes')) { $SwapEyes = $baseName -match '(?<![a-z0-9])rl(?![a-z0-9])' }
+if ($SwapEyes) { Write-Host 'Eyes  : right eye first in the input, exchanged for the output' }
 $sar = 1.0
 if (-not $IgnoreSar -and $vs.sample_aspect_ratio -and $vs.sample_aspect_ratio -match '^(\d+):(\d+)$' -and [int]$matches[1] -gt 0 -and [int]$matches[2] -gt 0) {
     $sar = [double]$matches[1] / [double]$matches[2]
@@ -403,7 +412,7 @@ try {
     $mvcTemp = Join-Path $temp 'stereo.mvc'
     $bat = Join-Path $temp 'encode.bat'
     $pathDirs = (@((Split-Path -Parent $ffmpeg), (Split-Path -Parent $x264)) | Select-Object -Unique) -join ';'
-    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout) --preset $Preset --force-cfr --output-csp i420 $(if ($TargetBitrate -gt 0) { "--mvc-combined-bitrate $TargetBitrate" } else { "--crf $Crf" }) $rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 --rc-lookahead 60 $X264Args"
+    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' }) --preset $Preset --force-cfr --output-csp i420 $(if ($TargetBitrate -gt 0) { "--mvc-combined-bitrate $TargetBitrate" } else { "--crf $Crf" }) $rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 --rc-lookahead 60 $X264Args"
     $inputArgs = "-i `"$(Format-Bat $inputFull)`""
     $stripSei = ''
     # Some ffmpeg builds reject H.264 streams that carry both container and in-band stereo metadata; the SEI is not needed for decoding.
