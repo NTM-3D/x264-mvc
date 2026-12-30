@@ -439,7 +439,7 @@ try {
     # Some ffmpeg builds reject H.264 streams that carry both container and in-band stereo metadata; the SEI is not needed for decoding.
     $probeBat = Join-Path $temp 'probe.bat'
     $probeLine = "`"$(Format-Bat $ffmpeg)`" -v error -y -t 1 -i `"$(Format-Bat $inputFull)`" $(Format-Bat $vf) -f null - > `"$(Format-Bat $temp)\probe.log`" 2>&1"
-    [System.IO.File]::WriteAllText($probeBat, "@echo off`r`n$probeLine`r`nexit /b %errorlevel%`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($probeBat, "@echo off`r`nchcp 65001 >nul`r`n$probeLine`r`nexit /b %errorlevel%`r`n", (New-Object System.Text.UTF8Encoding($false)))
     $probeProc = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c `"$probeBat`"" -PassThru -Wait -WindowStyle Hidden
     $probeFailed = ($probeProc.ExitCode -ne 0) -or ((Get-Content "$temp\probe.log" -Raw -ErrorAction SilentlyContinue) -match 'Task finished with error|Conversion failed|Error')
     if ($probeFailed) {
@@ -450,7 +450,8 @@ try {
     }
     $feed = "$stripSei`"$(Format-Bat $ffmpeg)`" -y -progress `"$(Format-Bat $temp)\ffmpeg_progress.txt`" $inputArgs $(Format-Bat $vf) -f rawvideo -pix_fmt yuv420p - 2> `"$(Format-Bat $temp)\ffmpeg.log`""
     $x264Exe = "`"$(Format-Bat $x264)`""
-    $lines = @('@echo off', "set `"PATH=$(Format-Bat $pathDirs);%PATH%`"")
+    # The file is UTF-8, and cmd reads it in the old code page unless told so: names with letters beyond ASCII would break.
+    $lines = @('@echo off', 'chcp 65001 >nul', "set `"PATH=$(Format-Bat $pathDirs);%PATH%`"")
     if ($TwoPass) {
         $stats = "$(Format-Bat $temp)\pass.log"
         $lines += "$feed | $x264Exe $encodeArgs --pass 1 --stats `"$stats`" -o NUL - > `"$(Format-Bat $temp)\encode.log`" 2>&1"
