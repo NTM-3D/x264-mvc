@@ -19,6 +19,7 @@ public static class Bd3dPacer
     {
         public long Packets, Moved;
         public double LargestShiftMs, StartShiftMs;
+        public double StoredMbit;  // most video of one view that a player holds ahead of its decoding
     }
 
     static int ClipOf(byte[] b, int o, int previous)
@@ -105,6 +106,8 @@ public static class Bd3dPacer
             long[] offset = new long[] { long.MinValue, long.MinValue };  // clock reference minus arrival time
             Dictionary<int, long>[] due = new Dictionary<int, long>[] { new Dictionary<int, long>(), new Dictionary<int, long>() };
             long[] start = new long[] { long.MinValue, long.MinValue };
+            List<long>[] decoded = new List<long>[] { new List<long>(), new List<long>() };
+            List<int>[] size = new List<int>[] { new List<int>(), new List<int>() };  // packets of each picture
             int clip = 0;
             Scan(f, false, delegate(byte[] b, int o)
             {
@@ -130,10 +133,12 @@ public static class Bd3dPacer
                         {
                             // Sound from before the first picture is not played and must not pull the start forward.
                             long d = stamp * 300 - offset[clip] - Lead;
+                            if (pid == 0x1011 + clip) { decoded[clip].Add(d + Lead); size[clip].Add(0); }
                             if (start[clip] == long.MinValue && (pid == 0x1011 || pid == 0x1012)) start[clip] = d;
                             due[clip][pid] = Math.Max(d, start[clip] == long.MinValue ? t : start[clip]);
                         }
                     }
+                    if (pid == 0x1011 + clip && size[clip].Count > 0) size[clip][size[clip].Count - 1]++;
                     time[clip][count[clip]++] = due[clip].TryGetValue(pid, out limit) && limit < t ? limit : t;
                 }
                 return false;
@@ -171,7 +176,8 @@ public static class Bd3dPacer
             }
 
             r.StartShiftMs = Math.Max(first[0] - time[0][0], first[1] - time[1][0]) / 27000.0;
-            int[] at = new int[2];
+            int[] at = new int[2], gone = new int[2];
+            long[] stored = new long[2];
             clip = 0;
             Scan(f, true, delegate(byte[] b, int o)
             {
@@ -180,6 +186,11 @@ public static class Bd3dPacer
                 for (int p = o; p < o + Unit; p += Packet)
                 {
                     long t = time[clip][at[clip]++];
+                    if ((((b[p + 5] & 31) << 8) | b[p + 6]) == 0x1011 + clip)
+                    {
+                        while (gone[clip] < size[clip].Count && decoded[clip][gone[clip]] <= t) stored[clip] -= size[clip][gone[clip]++];
+                        r.StoredMbit = Math.Max(r.StoredMbit, ++stored[clip] * 184 * 8 / 1e6);
+                    }
                     long shift = (Stamp(b, p) - t) & 0x3fffffff;
                     if (shift == 0) continue;
                     r.Moved++;

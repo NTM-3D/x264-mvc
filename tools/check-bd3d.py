@@ -202,6 +202,19 @@ def check_iso(path):
         d,ok=stream(clips[k],pid); es+=[d,pictures(d,units(d),start)]
         if not ok: bad.append('transport priority of view %d does not match its offset metadata'%k)
     bad+=check_structure(*es,rate(es[0]),True)
+    # A TrueHD track has to carry an AC-3 version of itself, marked 0x76 in its packet headers.
+    lossless=set(); core=set()
+    for _,p,b in clips[0]:
+        b=b[4:]
+        if not b[1]&0x40: continue
+        q=b[4+(b[4]+1 if b[3]&0x20 else 0):]
+        if p==0x100:
+            i=13+((q[11]&15)<<8|q[12]); end=4+((q[2]&15)<<8|q[3])-4
+            while i+5<=min(end,len(q)):
+                if q[i]==0x83: lossless.add((q[i+1]&31)<<8|q[i+2])
+                i+=5+((q[i+3]&15)<<8|q[i+4])
+        elif p in lossless and q[:3]==b'\0\0\1' and q[8]>=3 and q[8+q[8]]==0x76: core.add(p)
+    for p in sorted(lossless-core): bad.append('sound track %d is TrueHD without its AC-3 part, players may stay silent'%(p-0x1100+1))
     times={}
     for k,l in clips.items():
         off=0;prev=None;times[k]=[]

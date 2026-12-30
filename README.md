@@ -342,14 +342,14 @@ What it does besides calling the encoder:
 - **Color:** converts full range (0-255) and BT.601 to what a disc has, BT.709 in the limited range (16-235), and labels it so. HDR and BT.2020 sources are refused: convert them first.
 - **Frame rate:** picks one the 3D format has. 24 fps and 60 fps sources play 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
 - **Sources above 24 fps:** the 3D format has 1920x1080 at 23.976 fps only. `-HighFps 720p` keeps every picture at 1280x720. `drop` and `blend` keep 1920x1080: `drop` leaves pictures out (sharp, less even motion), `blend` averages them (even motion, softer where things move). Without the option the script asks before it starts; when nobody can answer, as in a scheduled job, it stops and says so.
-- **Sound and subtitles:** copies what a disc can hold, converts other sound to AC-3 640 kb/s, and has text subtitles drawn as pictures.
-- **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`).
+- **Sound and subtitles:** copies what a disc can hold, converts other sound to AC-3 640 kb/s, and has text subtitles drawn as pictures. On a disc a TrueHD track also carries an AC-3 version of itself, and players may stay silent without it. MKV files lack that part, so the script adds it (`tools/TrueHdCore.cs`); the lossless sound stays as it is.
+- **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`). It also measures how much video a player has to store ahead, and warns above the 30 Mbit it must have room for.
 
 **tsMuxeR and the clock references:** levelling the read rate needs a tsMuxeR built with `tools/tsmuxer-3d-clock.patch` (for 4.0.0). The releases, up to and including 4.1.0-rc1, write valid files on their own, but too few clock references to stay within the allowed 100 ms once packets move. The script therefore downloads a patched build from this project's v2.0.0 release, or uses your own from `downloaded-tools\tsMuxeR-3d-clock`. With `-TsMuxer` you can name another one; check its discs with the checker below. The change has been [proposed to tsMuxeR](https://github.com/teaching-droid/tsMuxer/issues/84).
 
 ## The checker: `tools/check-bd3d.py`
 
-Checks a finished ISO or a raw MVC stream against the limits and the picture structure of the white paper:
+Checks a finished ISO or a raw MVC stream against the limits and the picture structure of the white paper, and TrueHD tracks for their AC-3 part:
 
 ```sh
 python3 tools/check-bd3d.py movie.iso            # 48 Mb/s for both views together
@@ -375,7 +375,7 @@ For implementation details and additional constraints, see [README-MVC.md](READM
 - `x264.c`: small extensions to the original CLI option parsing and encode dispatch.
 - `mvc/`: MVC input coordination, output NAL handling, and related glue.
 - `encoder/`, `common/`, and `x264.h`: targeted extensions for reconstructed-view references, MVC bitstream signaling, and prediction.
-- `encode-mvc.ps1`, `tools/`: the script, its read rate leveller, the checker and the tsMuxeR patch. None of them is needed to build or use the encoder.
+- `encode-mvc.ps1`, `tools/`: the script, its read rate leveller and TrueHD helper, the checker and the tsMuxeR patch. None of them is needed to build or use the encoder.
 
 Contributions are welcome, particularly around independent conformance testing, reference-picture-list correctness, performance profiling, wider stock-x264 regression coverage, and real-player compatibility. Please include a reproducible test case and note whether a change affects 2D encoding, MVC encoding, or both. No upstream acceptance or certification is implied.
 

@@ -382,7 +382,8 @@ $audioKbps = 0
 $audioProbe = & $ffprobe -v error -select_streams a -show_entries stream=codec_name,profile,bit_rate -of json "$inputFull" | ConvertFrom-Json
 foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
     if ($slow) { $audioKbps += 640 }
-    elseif ($a.codec_name -in @('truehd', 'mlp') -or $a.profile -match 'DTS-HD') { $audioKbps += 6000 }
+    elseif ($a.codec_name -in @('truehd', 'mlp')) { $audioKbps += 8640 }  # with its AC-3 part
+    elseif ($a.profile -match 'DTS-HD') { $audioKbps += 6000 }
     elseif ($a.codec_name -match '^(ac3|eac3|dts|pcm)' -and $a.bit_rate -match '^[0-9]+$') { $audioKbps += [int]([double]$a.bit_rate / 1000) }
     elseif ($a.codec_name -match '^(dts|pcm)') { $audioKbps += 6000 }
     else { $audioKbps += 640 }
@@ -413,8 +414,8 @@ if (-not $NoLimits -or $userPeak) {
     # One clip may use the whole rate, up to 48 Mb/s; the pacer sets the final times, so this cap makes nothing late.
     $clipRate = if ($DiscRate -le 64000) { [math]::Min($DiscRate, 48000) } else { $DiscRate }
     $muxLimit = if ($NoLimits) { '' } else { "--maxbitrate=$clipRate" }
-    # tsMuxeR sends pictures 500 ms ahead. Above 48 Mb/s that would overfill the player's 30 Mbit buffer.
-    if ($muxLimit -and $DiscRate -gt 48000) { $muxLimit += ' --vbv-len=300' }
+    # tsMuxeR sends pictures 500 ms ahead, which can overfill the player's 30 Mbit buffer.
+    if ($muxLimit) { $muxLimit += ' --vbv-len=300' }
     Write-Host "Video peak $MaxBitrate kb/s, buffer $BufSize kbit, audio $audioKbps kb/s"
 }
 else { Write-Host 'No bitrate limits' }
@@ -506,10 +507,17 @@ try {
     $tracks = @()
     $current = $null
     foreach ($line in $trackOutput) {
-        if ($line -match 'Track ID:\s*(\d+)') { $current = [ordered]@{ Id = $matches[1]; Type = ''; Codec = ''; Lang = '' }; continue }
+        if ($line -match 'Track ID:\s*(\d+)') { $current = [ordered]@{ Id = $matches[1]; Type = ''; Codec = ''; Lang = ''; Delay = 0 }; continue }
         if ($line -match 'Stream type:\s*(.+)') { if ($current) { $current.Type = $matches[1].Trim() }; continue }
         if ($line -match 'Stream lang:\s*(\S+)') { if ($current) { $current.Lang = $matches[1] }; continue }
         if ($line -match 'Stream ID:\s*(.+)') { if ($current) { $current.Codec = $matches[1].Trim(); $tracks += [pscustomobject]$current; $current = $null }; continue }
+    }
+
+    # Shown after the stream ID, which completes a track.
+    $id = ''
+    foreach ($line in $trackOutput) {
+        if ($line -match 'Track ID:\s*(\d+)') { $id = $matches[1] }
+        elseif ($line -match 'Stream delay:\s*(-?\d+)') { $delay = [int]$matches[1]; $tracks | Where-Object { $_.Id -eq $id } | ForEach-Object { $_.Delay = $delay } }
     }
 
     $inputFwd = $inputFull -replace '\\', '/'
@@ -523,7 +531,7 @@ try {
     $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux$insert"
     # Audio codecs a Blu-ray player accepts; anything else is converted to AC-3 at its maximum bitrate.
     $audioFilter = "aresample=48000,$(if ($slow) { 'asetrate=47952,' })aresample=48000:async=1:first_pts=0"
-    $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_TRUEHD|A_MLP|A_LPCM'
+    $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_LPCM'
     foreach ($t in $tracks) {
         if ($t.Type -eq 'H.264') { continue }
         if ($t.Codec -match '^V_') { continue }
@@ -538,6 +546,24 @@ try {
             $ErrorActionPreference = $prevEap
             if (-not (Test-Path -LiteralPath $subs) -or (Get-Item -LiteralPath $subs).Length -eq 0) { $failed = $true; throw "Subtitle conversion failed for track $($t.Id). Files kept in $temp" }
             $metaLines += "$($t.Codec), $($subs -replace '\\', '/'), track=1$lang"
+            continue
+        }
+        # tsMuxeR calls TrueHD A_MLP when the AC-3 part that a disc needs is missing, and A_AC3 when it is there.
+        if ($t.Codec -eq 'A_MLP' -and $t.Type -eq 'TRUE-HD' -and -not $slow) {
+            $thd = Join-Path $temp "audio_$($t.Id).thd"
+            $core = Join-Path $temp "core_$($t.Id).ac3"
+            $joined = Join-Path $temp "audio_$($t.Id).ac3"
+            $map = "0:$([int]$t.Id - 1)"
+            $ErrorActionPreference = 'Continue'
+            & $ffmpeg -v fatal -y -i $inputFull -map $map -c copy -f truehd $thd -map $map -af aresample=48000 -c:a ac3 -b:a 640k -ac 6 $core 2>&1 | Out-Host
+            $ffmpegExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($ffmpegExit -ne 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
+            Add-Type -Path (Join-Path $root 'tools\TrueHdCore.cs')
+            try { [void][TrueHdCore]::Join($thd, $core, $joined) } catch { $failed = $true; throw }
+            Remove-Item -LiteralPath $thd, $core
+            Write-Host "Added the AC-3 part that a disc needs to TrueHD audio track $($t.Id)"
+            $metaLines += "A_AC3, $($joined -replace '\\', '/')$(if ($t.Delay) { ", timeshift=$($t.Delay)ms" })$lang"
             continue
         }
         if ($t.Codec -match '^A_' -and ($slow -or $t.Codec -notmatch "^($bdAudio)")) {
@@ -564,6 +590,8 @@ try {
         Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs')
         try { $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $clipRate) } catch { $failed = $true; throw }
         Write-Host ("Read rate held to {0} kb/s for both eyes together; {1:P1} of the packets sent earlier, by at most {2:N0} ms (start {3:N0} ms)" -f $DiscRate, ($pace.Moved / $pace.Packets), $pace.LargestShiftMs, $pace.StartShiftMs)
+        Write-Host ("A player stores up to {0:N1} of 30 Mbit of each view" -f $pace.StoredMbit)
+        if ($pace.StoredMbit -gt 30) { Write-Warning 'This is more than a Blu-ray 3D player has to have. Lower -MaxBitrate, or keep fewer audio tracks.' }
     }
     (Get-Content (Join-Path $temp 'encode.log') -ErrorAction SilentlyContinue) -match 'kb/s total' | Out-Host
     Write-Host "Created $finalIso"
