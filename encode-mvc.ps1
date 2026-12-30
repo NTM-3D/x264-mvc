@@ -44,6 +44,10 @@
     drop   1920x1080, leaves pictures out: sharp, but motion is less even
     blend  1920x1080, averages the pictures: even motion, but moving things are softer
   Without it the script asks, unless -EyeHeight 720, -Fps or -NoLimits already answers the question.
+.PARAMETER SubDepth
+  Depth of flat text subtitles, from -127 to 127: positive is in front of the screen, negative behind it, in pixels
+  per eye; 0 leaves them on the screen. Without it the script asks when the source has any. Tracks with "3D" in their
+  title and image subtitles are not changed.
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
@@ -70,6 +74,7 @@ param(
     [string]$Split = 'auto',
     [int]$DiscRate = 0,
     [string]$Preset = '',
+    [Nullable[int]]$SubDepth = $null,
     [string]$X264 = '',
     [string]$FfmpegDir = '',
     [string]$TsMuxer = '',
@@ -81,6 +86,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($null -ne $SubDepth -and [math]::Abs($SubDepth) -gt 127) { throw '-SubDepth goes from -127 to 127.' }
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-SwapEyes] [-Output iso|mvc] [-OutDir dir]'
@@ -320,6 +326,23 @@ if ($layout.Layout -eq 'frames' -and -not $pairEyes) { $n, $d = $fpsKey -split '
 $fpsMux = $fpsMap[$fpsKey].Mux
 $keyint = [int][math]::Round($fpsMap[$fpsKey].Val)
 
+# Flat text subtitles get a depth: a 3D plane that the encoder writes and the tracks are bound to.
+$flatText = @()
+if ($Output -eq 'iso') {
+    $subProbe = & $ffprobe -v error -select_streams s -show_entries stream=index,codec_name:stream_tags=title,language -of json "$inputFull" | ConvertFrom-Json
+    $flatText = @($subProbe.streams | Where-Object { $_ -and $_.codec_name -in 'subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text' -and $_.tags.title -notmatch '(?<![a-z0-9])3D(?![a-z0-9])' })
+}
+if ($flatText -and $null -eq $SubDepth) {
+    if ([Console]::IsInputRedirected) { throw 'The source has flat text subtitles. Choose their depth with -SubDepth, from -127 to 127 (0: on the screen).' }
+    Write-Host "The source has $($flatText.Count) flat text subtitle track(s). How far in front of the screen should they be?"
+    while ($null -eq $SubDepth) {
+        $answer = "$(Read-Host 'Depth: 1 to 127 in front, -1 to -127 behind, 0 on the screen (-SubDepth skips this question)')".Trim()
+        if ($answer -match '^[+-]?\d{1,3}$' -and [math]::Abs([int]$answer) -le 127) { $SubDepth = [int]$answer }
+    }
+}
+$subPlane = $flatText -and $SubDepth -ne 0
+if ($flatText) { Write-Host "Subs  : $($flatText.Count) flat text track(s) at depth $SubDepth" }
+
 # Geometry: per-eye canvas is fixed by the Blu-ray profile; the eye picture is fitted into it keeping its display aspect ratio.
 $canvasH = $EyeHeight
 $canvasW = 2 * [int][math]::Round($EyeHeight * 16 / 9 / 2)
@@ -434,7 +457,7 @@ try {
     $mvcTemp = Join-Path $temp 'stereo.mvc'
     $bat = Join-Path $temp 'encode.bat'
     $pathDirs = (@((Split-Path -Parent $ffmpeg), (Split-Path -Parent $x264)) | Select-Object -Unique) -join ';'
-    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' })$(if ($Preset) { " --preset $Preset" }) --force-cfr --output-csp i420$(if ($TargetBitrate -gt 0) { " --mvc-combined-bitrate $TargetBitrate" } elseif ($Crf -ge 0) { " --crf $($Crf.ToString([Globalization.CultureInfo]::InvariantCulture))" })$rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 $X264Args"
+    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' })$(if ($Preset) { " --preset $Preset" }) --force-cfr --output-csp i420$(if ($TargetBitrate -gt 0) { " --mvc-combined-bitrate $TargetBitrate" } elseif ($Crf -ge 0) { " --crf $($Crf.ToString([Globalization.CultureInfo]::InvariantCulture))" })$(if ($subPlane) { " --mvc-plane 0:$SubDepth" })$rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 $X264Args"
     $inputArgs = "-i `"$(Format-Bat $inputFull)`""
     $stripSei = ''
     # Some ffmpeg builds reject H.264 streams that carry both container and in-band stereo metadata; the SEI is not needed for decoding.
@@ -525,7 +548,7 @@ try {
     $metaPath = Join-Path $temp 'remux.meta'
     $metaLines = @("MUXOPT --blu-ray $muxLimit")
     # The preset writes every message itself; tsMuxeR would only replace them with other values.
-    $insert = if ($NoLimits) { ', insertSEI' } else { '' }
+    $insert = if ($NoLimits -and -not $subPlane) { ', insertSEI' } else { '' }
     # tsMuxeR numbers a combined AVC/MVC track's MVC part 1 and its AVC part 2.
     $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux$insert"
     $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux$insert"
@@ -538,6 +561,7 @@ try {
         $lang = if ($t.Lang) { ", lang=$($t.Lang)" } else { '' }
         # tsMuxeR draws text subtitles as pictures and needs the picture size for that.
         if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux" }
+        if ($subPlane -and ([int]$t.Id - 1) -in $flatText.index) { $lang += ', 3d-plane=0' }
         if ($t.Codec -match '^S_' -and $slow) {
             # Copied with its times stretched like the picture.
             $subs = Join-Path $temp "subs_$($t.Id).mkv"
