@@ -28,7 +28,7 @@
   max: the most the Blu-ray 3D format allows, 48 Mb/s per eye and 64 Mb/s together (video 60 Mb/s, no deblocking).
   Sets -MaxBitrate, -BufSize and -DiscRate; each of them can still be given.
 .PARAMETER Crf
-  Picture quality: lower is better and larger. Default: that of the encoder's Blu-ray 3D preset, 18.
+  Picture quality: lower is better and larger. Default: that of the encoder's Blu-ray 3D preset, 14.
 .PARAMETER Preset
   How hard the encoder works, as in x264: medium, slower, veryslow ... Slower gives a smaller file at the same quality.
   Default: that of the encoder's Blu-ray 3D preset, slower.
@@ -394,7 +394,7 @@ $rateArgs = ''
 if ($NoLimits) {
     $muxLimit = ''
     # Without limits there is no Blu-ray 3D preset, so its speed and quality are given here.
-    $presetArgs = "--preset slower --crf 18 --mvc --aud --slices 4 --bframes 3 --ref 4 --keyint $keyint"
+    $presetArgs = "--preset slower --crf 14 --mvc --aud --slices 4 --bframes 3 --ref 4 --keyint $keyint"
 }
 elseif (-not $userPeak -and $MaxBitrate -gt $videoRoom) {
     $MaxBitrate = [math]::Max(8000, $videoRoom)
