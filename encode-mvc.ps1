@@ -509,14 +509,14 @@ try {
     foreach ($line in $trackOutput) {
         if ($line -match 'Track ID:\s*(\d+)') { $current = [ordered]@{ Id = $matches[1]; Type = ''; Codec = ''; Lang = ''; Delay = 0 }; continue }
         if ($line -match 'Stream type:\s*(.+)') { if ($current) { $current.Type = $matches[1].Trim() }; continue }
-        if ($line -match 'Stream lang:\s*(\S+)') { if ($current) { $current.Lang = $matches[1] }; continue }
         if ($line -match 'Stream ID:\s*(.+)') { if ($current) { $current.Codec = $matches[1].Trim(); $tracks += [pscustomobject]$current; $current = $null }; continue }
     }
 
-    # Shown after the stream ID, which completes a track.
+    # Language and delay come after the stream ID, which completes a track.
     $id = ''
     foreach ($line in $trackOutput) {
         if ($line -match 'Track ID:\s*(\d+)') { $id = $matches[1] }
+        elseif ($line -match 'Stream lang:\s*([a-z]{3})' -and $matches[1] -ne 'und') { $language = $matches[1]; $tracks | Where-Object { $_.Id -eq $id } | ForEach-Object { $_.Lang = $language } }
         elseif ($line -match 'Stream delay:\s*(-?\d+)') { $delay = [int]$matches[1]; $tracks | Where-Object { $_.Id -eq $id } | ForEach-Object { $_.Delay = $delay } }
     }
 
