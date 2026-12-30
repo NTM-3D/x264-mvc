@@ -9,7 +9,7 @@ The project has two parts, documented separately below:
 | Part | What it does | What it does not do |
 | --- | --- | --- |
 | [**The encoder**](#the-encoder-x264), `x264` | Encodes two views to an H.264/MVC stream: prediction between the views, shared rate control, the Blu-ray 3D presets | No sound, no subtitles, no scaling to the disc's picture size, no disc image |
-| [**The script**](#the-script-encode-mvcps1), `encode-mvc.ps1` (Windows) | Turns a 3D video file into a Blu-ray 3D ISO: detects the 3D layout, scales and pads, matches the frame rate, converts sound, runs the encoder and tsMuxeR, levels the read rate | Nothing in the encoder depends on it |
+| [**The script**](#the-script-encode-mvcps1), `encode-mvc.ps1` (Windows, PowerShell 5.1 or newer) | Turns a 3D video file into a Blu-ray 3D ISO: detects the 3D layout, scales and pads, matches the frame rate, converts sound, runs the encoder and tsMuxeR, levels the read rate | Nothing in the encoder depends on it |
 
 The goal is a maintainable, upstream-friendly extension rather than a separate MVC encoder with its own command-line interface. Changes specific to stereo encoding are kept in the `mvc/` directory where possible.
 
@@ -296,7 +296,7 @@ Everything in this chapter is done by the script, not by the encoder. It needs `
 powershell -ExecutionPolicy Bypass -File .\encode-mvc.ps1 movie.htab.mkv -SubDepth 12
 ```
 
-The ISO is written next to the video. The first run needs the internet, for ffmpeg and tsMuxeR. Windows normally blocks downloaded scripts; `-ExecutionPolicy Bypass` allows this one, for this run only. Where scripts are allowed, the short form works too, in Windows PowerShell and PowerShell 7:
+The ISO is written next to the video. The first run needs the internet, for ffmpeg and tsMuxeR. Windows normally blocks downloaded scripts; `-ExecutionPolicy Bypass` allows this one, for this run only. Where scripts are allowed, the short form works too. The PowerShell 5.1 that comes with Windows is enough:
 
 ```powershell
 .\encode-mvc.ps1 movie.full_tab.mkv -OutDir out                  # a disc: 48 Mb/s for everything
