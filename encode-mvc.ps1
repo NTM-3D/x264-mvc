@@ -629,8 +629,7 @@ try {
             $ffmpegExit = $LASTEXITCODE
             $ErrorActionPreference = $prevEap
             if ($ffmpegExit -ne 0) { $failed = $true; throw "Audio conversion failed for track $($t.Id). Files kept in $temp" }
-            Add-Type -Path (Join-Path $root 'tools\TrueHdCore.cs')
-            try { [void][TrueHdCore]::Join($thd, $core, $joined) } catch { $failed = $true; throw }
+            try { Add-Type -Path (Join-Path $root 'tools\TrueHdCore.cs') -IgnoreWarnings; [void][TrueHdCore]::Join($thd, $core, $joined) } catch { $failed = $true; throw }
             Remove-Item -LiteralPath $thd, $core
             Write-Host "Added the AC-3 part that a disc needs to TrueHD audio track $($t.Id)"
             $metaLines += "A_AC3, $($joined -replace '\\', '/')$(if ($t.Delay) { ", timeshift=$($t.Delay)ms" })$lang"
@@ -657,8 +656,12 @@ try {
     $ErrorActionPreference = $prevEap
     if ($muxExit -ne 0 -or -not (Test-Path -LiteralPath $finalIso)) { $failed = $true; throw "tsMuxeR failed. Files kept in $temp" }
     if (-not $NoLimits) {
-        Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs')
-        try { $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $clipRate) } catch { $failed = $true; throw }
+        # Windows PowerShell takes compiler warnings for errors. Without this step the disc is not valid, so do not leave it.
+        try {
+            Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs') -IgnoreWarnings
+            $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $clipRate)
+        }
+        catch { $failed = $true; Remove-Item -LiteralPath $finalIso -ErrorAction SilentlyContinue; throw }
         Write-Host ("Read rate held to {0} kb/s for both eyes together; {1:P1} of the packets sent earlier, by at most {2:N0} ms (start {3:N0} ms)" -f $DiscRate, ($pace.Moved / $pace.Packets), $pace.LargestShiftMs, $pace.StartShiftMs)
         Write-Host ("A player stores up to {0:N1} of 30 Mbit of each view" -f $pace.StoredMbit)
         if ($pace.StoredMbit -gt 30) { Write-Warning 'This is more than a Blu-ray 3D player has to have. Lower -MaxBitrate, or keep fewer audio tracks.' }
