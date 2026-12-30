@@ -45,9 +45,9 @@
     blend  1920x1080, averages the pictures: even motion, but moving things are softer
   Without it the script asks, unless -EyeHeight 720, -Fps or -NoLimits already answers the question.
 .PARAMETER SubDepth
-  Depth of flat text subtitles, from -127 to 127: positive is in front of the screen, negative behind it, in pixels
-  per eye; 0 leaves them on the screen. Without it the script asks when the source has any. Tracks with "3D" in their
-  title and image subtitles are not changed.
+  Depth of the subtitles, from -127 to 127: positive is in front of the screen, negative behind it, in pixels per eye;
+  0 leaves them on the screen. Without it the script asks when the source has any. Text and image subtitles (PGS) of the
+  size of the disc picture are used; those that cannot work on a disc are left out, and the script names them.
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
@@ -125,7 +125,7 @@ function Find-Tool([string]$name, [string[]]$dirs) {
     foreach ($d in $dirs) {
         if ($d) {
             $p = Join-Path $d $name
-            if (Test-Path -LiteralPath $p) { return (Resolve-Path -LiteralPath $p).Path }
+            if (Test-Path -LiteralPath $p) { return (Resolve-Path -LiteralPath $p).ProviderPath }
         }
     }
     $cmd = Get-Command $name -ErrorAction SilentlyContinue
@@ -146,7 +146,7 @@ function ConvertTo-Rational([string]$s) {
 
 function Get-Even([double]$v) { [int]([math]::Max(2, 2 * [math]::Round($v / 2))) }
 
-$inputFull = (Resolve-Path -LiteralPath $InputFile).Path
+$inputFull = (Resolve-Path -LiteralPath $InputFile).ProviderPath
 $baseName = [System.IO.Path]::GetFileNameWithoutExtension($inputFull)
 $outName = if ($Name) { $Name } else { $baseName }
 
@@ -326,27 +326,46 @@ if ($layout.Layout -eq 'frames' -and -not $pairEyes) { $n, $d = $fpsKey -split '
 $fpsMux = $fpsMap[$fpsKey].Mux
 $keyint = [int][math]::Round($fpsMap[$fpsKey].Val)
 
-# Flat text subtitles get a depth: a 3D plane that the encoder writes and the tracks are bound to.
-$flatText = @()
+# Geometry: per-eye canvas is fixed by the Blu-ray profile; the eye picture is fitted into it keeping its display aspect ratio.
+$canvasH = $EyeHeight
+$canvasW = 2 * [int][math]::Round($EyeHeight * 16 / 9 / 2)
+if (-not $NoLimits -and $EyeHeight -notin 720, 1080) { Write-Warning "$EyeHeight lines per eye is outside the Blu-ray 3D format (1080 or 720)." }
+
+# Subtitles: the disc draws them flat and moves them by the depth of a 3D plane, which the encoder writes.
+$subs = @()
 if ($Output -eq 'iso') {
     $subProbe = & $ffprobe -v error -select_streams s -show_entries stream=index,codec_name:stream_tags=title,language -of json "$inputFull" | ConvertFrom-Json
-    $flatText = @($subProbe.streams | Where-Object { $_ -and $_.codec_name -in 'subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text' -and $_.tags.title -notmatch '(?<![a-z0-9])3D(?![a-z0-9])' })
+    $subStreams = @($subProbe.streams | Where-Object { $_ })
+    # An image track tells its size in each picture only; look at a few minutes of the film.
+    $pgsSize = @{}
+    if ($subStreams.codec_name -contains 'hdmv_pgs_subtitle') {
+        $places = @(0, 0.1, 0.3, 0.5, 0.7 | ForEach-Object { "$([int]($duration * $_))%+60" } | Select-Object -Unique) -join ','
+        $index = -1
+        & $ffprobe -v error -select_streams s -read_intervals $places -show_entries packet=stream_index,data -show_data -of default=noprint_wrappers=1 "$inputFull" | ForEach-Object {
+            if ($_ -match '^stream_index=(\d+)') { $index = [int]$matches[1] }
+            elseif (-not $pgsSize.ContainsKey($index) -and $_ -match '^0+: 16[0-9a-f]{2} [0-9a-f]{2}([0-9a-f]{2}) ([0-9a-f]{2})([0-9a-f]{2}) ([0-9a-f]{2})') {
+                $pgsSize[$index] = "$([Convert]::ToInt32($matches[1] + $matches[2], 16))x$([Convert]::ToInt32($matches[3] + $matches[4], 16))"
+            }
+        }
+    }
+    foreach ($t in $subStreams) {
+        $label = "$($t.index + 1)$(if ($t.tags.language) { " $($t.tags.language)" })$(if ($t.tags.title) { " '$($t.tags.title)'" })"
+        $why = if ($t.codec_name -notin 'subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text', 'hdmv_pgs_subtitle') { "a disc cannot hold $($t.codec_name)" }
+        elseif ($t.tags.title -match '(?<![a-z0-9])3D(?![a-z0-9])') { 'made for 3D files, it would show twice on a disc' }
+        elseif ($pgsSize[[int]$t.index] -and $pgsSize[[int]$t.index] -ne "${canvasW}x$canvasH") { "images for $($pgsSize[[int]$t.index]), the disc has ${canvasW}x$canvasH" }
+        if ($why) { Write-Warning "Subtitle track $label left out: $why." } else { $subs += [int]$t.index }
+    }
 }
-if ($flatText -and $null -eq $SubDepth) {
-    if ([Console]::IsInputRedirected) { throw 'The source has flat text subtitles. Choose their depth with -SubDepth, from -127 to 127 (0: on the screen).' }
-    Write-Host "The source has $($flatText.Count) flat text subtitle track(s). How far in front of the screen should they be?"
+if ($subs -and $null -eq $SubDepth) {
+    if ([Console]::IsInputRedirected) { throw 'The source has subtitles. Choose their depth with -SubDepth, from -127 to 127 (0: on the screen).' }
+    Write-Host "The disc gets $($subs.Count) subtitle track(s). How far in front of the screen should they be?"
     while ($null -eq $SubDepth) {
         $answer = "$(Read-Host 'Depth: 1 to 127 in front, -1 to -127 behind, 0 on the screen (-SubDepth skips this question)')".Trim()
         if ($answer -match '^[+-]?\d{1,3}$' -and [math]::Abs([int]$answer) -le 127) { $SubDepth = [int]$answer }
     }
 }
-$subPlane = $flatText -and $SubDepth -ne 0
-if ($flatText) { Write-Host "Subs  : $($flatText.Count) flat text track(s) at depth $SubDepth" }
-
-# Geometry: per-eye canvas is fixed by the Blu-ray profile; the eye picture is fitted into it keeping its display aspect ratio.
-$canvasH = $EyeHeight
-$canvasW = 2 * [int][math]::Round($EyeHeight * 16 / 9 / 2)
-if (-not $NoLimits -and $EyeHeight -notin 720, 1080) { Write-Warning "$EyeHeight lines per eye is outside the Blu-ray 3D format (1080 or 720)." }
+$subPlane = $subs -and $SubDepth -ne 0
+if ($subs) { Write-Host "Subs  : $($subs.Count) track(s) at depth $SubDepth" }
 
 switch ($layout.Layout) {
     'sbs' {
@@ -445,7 +464,7 @@ else { Write-Host 'No bitrate limits' }
 
 if (-not $OutDir) { $OutDir = Split-Path -Parent $inputFull }
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
-$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
+$OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
 
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("mvc_" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
@@ -559,9 +578,12 @@ try {
         if ($t.Type -eq 'H.264') { continue }
         if ($t.Codec -match '^V_') { continue }
         $lang = if ($t.Lang) { ", lang=$($t.Lang)" } else { '' }
-        # tsMuxeR draws text subtitles as pictures and needs the picture size for that.
-        if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux" }
-        if ($subPlane -and ([int]$t.Id - 1) -in $flatText.index) { $lang += ', 3d-plane=0' }
+        if ($t.Codec -match '^S_') {
+            if (([int]$t.Id - 1) -notin $subs) { continue }
+            # tsMuxeR draws text as pictures and needs the picture size for that. Its own letters are tiny and touch the edge.
+            if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux, font-name=Arial, font-size=$([int]($canvasH / 20)), font-border=3, bottom-offset=$([int]($canvasH / 22))" }
+            if ($subPlane) { $lang += ', 3d-plane=0' }
+        }
         if ($t.Codec -match '^S_' -and $slow) {
             # Copied with its times stretched like the picture.
             $subs = Join-Path $temp "subs_$($t.Id).mkv"
