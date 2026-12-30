@@ -232,7 +232,7 @@ Only the frame rate, the layout and the files are not part of a preset.
 | `--preset` | **How hard the encoder works.** Slower gives a smaller file at about the same quality, or a better picture at the same bitrate |
 | Peak and buffer | **The ceiling** a player can read. It only cuts in where a scene would need more |
 
-The presets use `--preset slower --crf 14` instead of x264's `medium` and 23: a disc has room for more than 23 uses, and a film is encoded once. What more bits give, on four seconds of a 1080p animated film with `--mvc-bluray3d`:
+The presets use `--preset slower --crf 14` instead of x264's `medium` and 23. Bitrate and SSIM on four seconds of a 1080p animated film with `--mvc-bluray3d`:
 
 | `--crf` | Both views, average | SSIM of the first view |
 | --- | --- | --- |
@@ -253,7 +253,7 @@ The values follow the public [BDA white paper 2.B, July 2011](https://web.archiv
 
 ### 3D planes: subtitles in depth
 
-A Blu-ray 3D player moves subtitles and menus towards the viewer or away by the depth of a **3D plane**, one value for every picture. These options write the depths while encoding, so nothing has to be changed afterwards. They work with any MVC settings, with or without a preset. All 32 planes are always written; those without a depth are empty, so that it can still be set later. That costs about 6 kb/s; `--mvc-no-empty-planes` leaves them out. The options take the same values and files as [3DPlaneForge](https://github.com/NTM-3D/3DPlaneForge) and give the same result.
+These options write the depths of the 3D planes while encoding. They work with any MVC settings, with or without a preset. All 32 planes are always written; those without a depth are empty, so that it can still be set later. That costs about 6 kb/s; `--mvc-no-empty-planes` leaves them out. The options take the same values and files as [3DPlaneForge](https://github.com/NTM-3D/3DPlaneForge) and give the same result.
 
 | Option | Meaning |
 | --- | --- |
@@ -354,7 +354,7 @@ What it does besides calling the encoder:
 - **Color:** converts full range (0-255) and BT.601 to what a disc has, BT.709 in the limited range (16-235), and labels it so. HDR and BT.2020 sources are refused: convert them first.
 - **Frame rate:** picks one the 3D format has. 24 fps and 60 fps sources play 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
 - **Sources above 24 fps:** the 3D format has 1920x1080 at 23.976 fps only. `-HighFps 720p` keeps every picture at 1280x720. `drop` and `blend` keep 1920x1080: `drop` leaves pictures out (sharp, less even motion), `blend` averages them (even motion, softer where things move). Without the option the script asks before it starts; when nobody can answer, as in a scheduled job, it stops and says so.
-- **Sound:** copies what a disc can hold and converts other sound to AC-3 640 kb/s. On a disc a TrueHD track also carries an AC-3 version of itself, and players may stay silent without it. MKV files lack that part, so the script adds it (`tools/TrueHdCore.cs`); the lossless sound stays as it is.
+- **Sound:** copies what a disc can hold and converts other sound to AC-3 640 kb/s. TrueHD from MKV files gets the AC-3 part it needs on a disc (`tools/TrueHdCore.cs`).
 - **Subtitles:** text (drawn as pictures by tsMuxeR) and image subtitles (PGS) of the size of the disc picture go on 3D plane 0 with the depth of `-SubDepth`; without it the script asks before it starts. Positive is in front of the screen, in pixels per eye. What cannot work on a disc is left out, and the script says which tracks and why: images of another size, such as 3840x2160, tracks drawn for both eyes (`3D` in their title), formats a disc does not have, and everything after the first 32 tracks, the most a disc can hold.
 - **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`). It also measures how much video a player has to store ahead, and warns above the 30 Mbit it must have room for.
 
