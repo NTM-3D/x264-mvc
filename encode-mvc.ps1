@@ -27,6 +27,11 @@
   disc (default): everything together stays within 48 Mb/s, the read rate of an ordinary 3D disc.
   max: the most the Blu-ray 3D format allows, 48 Mb/s per eye and 64 Mb/s together (video 60 Mb/s, no deblocking).
   Sets -MaxBitrate, -BufSize and -DiscRate; each of them can still be given.
+.PARAMETER Crf
+  Picture quality: lower is better and larger. Default: that of the encoder's Blu-ray 3D preset, 18.
+.PARAMETER Preset
+  How hard the encoder works, as in x264: medium, slower, veryslow ... Slower gives a smaller file at the same quality.
+  Default: that of the encoder's Blu-ray 3D preset, slower.
 .PARAMETER MaxBitrate
   Video peak of both eyes in kb/s (default 40000, or 60000 with -Target max); any value you give is used as is.
 .PARAMETER Split
@@ -57,14 +62,14 @@ param(
     [ValidateRange(64, 4320)][int]$EyeHeight = 1080,
     [string]$Fps = 'auto',
     [ValidateSet('ask', '720p', 'drop', 'blend')][string]$HighFps = 'ask',
-    [double]$Crf = 18,
+    [double]$Crf = -1,
     [ValidateSet('disc', 'max')][string]$Target = 'disc',
     [int]$MaxBitrate = 0,
     [int]$BufSize = 0,
     [int]$TargetBitrate = 0,
     [string]$Split = 'auto',
     [int]$DiscRate = 0,
-    [string]$Preset = 'slower',
+    [string]$Preset = '',
     [string]$X264 = '',
     [string]$FfmpegDir = '',
     [string]$TsMuxer = '',
@@ -237,7 +242,7 @@ if ($Output -eq 'iso') {
 }
 
 # Probe the source
-$probe = & $ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate -of json "$inputFull" | ConvertFrom-Json
+$probe = & $ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,pix_fmt,color_range,color_space,color_transfer,color_primaries -of json "$inputFull" | ConvertFrom-Json
 $vs = $probe.streams | Select-Object -First 1
 if (-not $vs -or -not $vs.width -or -not $vs.height) { throw 'No video stream found in input.' }
 $srcW = [int]$vs.width
@@ -336,7 +341,19 @@ switch ($layout.Layout) {
 }
 if ($dar -ge $canvasW / $canvasH) { $fitW = $canvasW; $fitH = [math]::Min($canvasH, (Get-Even ($canvasW / $dar))) }
 else { $fitH = $canvasH; $fitW = [math]::Min($canvasW, (Get-Even ($canvasH * $dar))) }
-$fitFilter = "scale=${fitW}:${fitH}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,pad=${canvasW}:${canvasH}:(ow-iw)/2:(oh-ih)/2:black"
+# Color: a disc has BT.709 in the limited range (16-235). Raw pictures carry no labels, so convert here and label below.
+if ($vs.color_transfer -in 'smpte2084', 'arib-std-b67' -or $vs.color_primaries -eq 'bt2020' -or $vs.color_space -match '^bt2020') {
+    throw "The source is HDR or BT.2020 video ($((@($vs.color_space, $vs.color_primaries, $vs.color_transfer) | Where-Object { $_ }) -join ", ")). Blu-ray 3D has BT.709 only; convert the source to it first."
+}
+$color = 'out_range=tv:out_color_matrix=bt709'
+if ($vs.pix_fmt -notmatch '^(gbr|rgb|bgr|argb|abgr|0rgb|0bgr|pal8)') {
+    $inRange = if ($vs.color_range -eq 'pc' -or $vs.pix_fmt -match '^yuvj') { 'pc' } else { 'tv' }
+    # Without a label: standard definition is BT.601, the rest BT.709.
+    $inMatrix = if ($vs.color_space -in 'bt709', 'fcc', 'smpte170m', 'bt470bg', 'smpte240m') { $vs.color_space } elseif ($eyeH -le 576 -and $eyeW -le 1024) { 'smpte170m' } else { 'bt709' }
+    $color += ":in_range=${inRange}:in_color_matrix=$inMatrix"
+    if ($inRange -eq 'pc' -or $inMatrix -ne 'bt709') { Write-Host "Color : converted from $(if ($inRange -eq 'pc') { 'full' } else { 'limited' }) range $inMatrix to limited range bt709" }
+}
+$fitFilter = "scale=${fitW}:${fitH}:${color}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,pad=${canvasW}:${canvasH}:(ow-iw)/2:(oh-ih)/2:black"
 # Blending: five steps per output picture, so that each one is the average of the source over exactly its own time.
 $blend = if ($HighFps -eq 'blend' -and $fewer) { "fps=5*$fpsKey,tmix=frames=5,trim=start_frame=4,framestep=5,setpts=PTS-4/(5*$fpsKey)/TB," } else { '' }
 $tail = "$(if ($slow) { 'settb=AVTB,setpts=PTS*1001/1000,' })${blend}fps=$fpsX264,format=yuv420p"
@@ -376,7 +393,8 @@ $presetArgs = "$(if ($Target -eq 'max') { '--mvc-bluray3d-max' } else { '--mvc-b
 $rateArgs = ''
 if ($NoLimits) {
     $muxLimit = ''
-    $presetArgs = "--mvc --aud --slices 4 --bframes 3 --ref 4 --keyint $keyint"
+    # Without limits there is no Blu-ray 3D preset, so its speed and quality are given here.
+    $presetArgs = "--preset slower --crf 18 --mvc --aud --slices 4 --bframes 3 --ref 4 --keyint $keyint"
 }
 elseif (-not $userPeak -and $MaxBitrate -gt $videoRoom) {
     $MaxBitrate = [math]::Max(8000, $videoRoom)
@@ -384,7 +402,10 @@ elseif (-not $userPeak -and $MaxBitrate -gt $videoRoom) {
 }
 if (-not $NoLimits -or $userPeak) {
     $needed = [int][math]::Ceiling($MaxBitrate * $tsOverhead + $audioKbps + 800)
-    $rateArgs = "--mvc-split $Split --mvc-combined-vbv-maxrate $MaxBitrate --mvc-combined-vbv-bufsize $BufSize"
+    # The preset knows its own limits; only others are passed on.
+    if ($Split -ne 'auto') { $rateArgs += " --mvc-split $Split" }
+    if ($NoLimits -or $MaxBitrate -ne $limits.Video) { $rateArgs += " --mvc-combined-vbv-maxrate $MaxBitrate" }
+    if ($NoLimits -or $BufSize -ne $limits.Buffer) { $rateArgs += " --mvc-combined-vbv-bufsize $BufSize" }
     if (-not $NoLimits -and $MaxBitrate -gt $videoRoom) {
         $DiscRate = $needed
         Write-Warning "A video peak of $MaxBitrate kb/s needs a read rate of $needed kb/s, above the $($limits.Rate) of -Target $Target."
@@ -412,7 +433,7 @@ try {
     $mvcTemp = Join-Path $temp 'stereo.mvc'
     $bat = Join-Path $temp 'encode.bat'
     $pathDirs = (@((Split-Path -Parent $ffmpeg), (Split-Path -Parent $x264)) | Select-Object -Unique) -join ';'
-    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' }) --preset $Preset --force-cfr --output-csp i420 $(if ($TargetBitrate -gt 0) { "--mvc-combined-bitrate $TargetBitrate" } else { "--crf $Crf" }) $rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 --rc-lookahead 60 $X264Args"
+    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' })$(if ($Preset) { " --preset $Preset" }) --force-cfr --output-csp i420$(if ($TargetBitrate -gt 0) { " --mvc-combined-bitrate $TargetBitrate" } elseif ($Crf -ge 0) { " --crf $($Crf.ToString([Globalization.CultureInfo]::InvariantCulture))" })$rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 $X264Args"
     $inputArgs = "-i `"$(Format-Bat $inputFull)`""
     $stripSei = ''
     # Some ffmpeg builds reject H.264 streams that carry both container and in-band stereo metadata; the SEI is not needed for decoding.

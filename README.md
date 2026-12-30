@@ -208,11 +208,12 @@ x264 --mvc --bluray-compat --aud --pic-struct \
   --fps 24000/1001 --mvc-layout tb --preset slower --crf 18 -o movie.mvc top-bottom.y4m
 ```
 
-The last line of each is yours: input, layout, frame rate, speed and quality are not part of a preset.
+Only the frame rate, the layout and the files are not part of a preset.
 
 | Option | Why |
 | --- | --- |
 | `--level 4.1`, `--slices 6` | Required by the format |
+| `--preset slower`, `--crf 18` | Speed and quality, see below |
 | `--bframes 3`, `--ref 3` | The most it allows: both views together may keep 6 pictures |
 | `--keyint 24` | One second, the longest it allows: 60 at 59.94 fps, 50 at 50 |
 | `--weightp 1` | The strongest weighted prediction of x264's Blu-ray mode. With `--preset ultrafast` it stays 0 |
@@ -222,7 +223,26 @@ The last line of each is yours: input, layout, frame rate, speed and quality are
 | `--vbv-maxrate`, `--mvc-dependent-vbv-maxrate` and their `-bufsize` | The most one view may take of that |
 | `--no-deblock` | Required above 48000 kb/s |
 
-The presets leave quality to `--preset` and `--crf` (or `--mvc-combined-bitrate`), as x264 does. Without them you get x264's defaults, `medium` and 23; for a disc use `--preset slower --crf 18` or a lower CRF. The limits only cut in where a scene would exceed them.
+#### Quality, speed and limits
+
+| Setting | What it decides |
+| --- | --- |
+| `--crf` | **How good the picture is.** Lower is better and larger. Each scene gets the bits it needs for that quality |
+| `--preset` | **How hard the encoder works.** Slower gives a smaller file at about the same quality, or a better picture at the same bitrate |
+| Peak and buffer | **The ceiling** a player can read. It only cuts in where a scene would need more |
+
+The presets use `--preset slower --crf 18` instead of x264's `medium` and 23: a disc has room for more than 23 uses, and a film is encoded once. What more bits give, on four seconds of a 1080p animated film with `--mvc-bluray3d`:
+
+| `--crf` | Both views, average | SSIM of the base view |
+| --- | --- | --- |
+| 23 | 6.0 Mb/s | 17.9 dB |
+| 18 | 12.0 Mb/s | 19.6 dB |
+| 16 | 16.3 Mb/s | 20.4 dB |
+| 14 | 22.6 Mb/s | 21.2 dB |
+| 12 | 31.9 Mb/s | 22.0 dB |
+| 10 | at the limit | 22.6 dB |
+
+Other films need more or less for the same quality. To fill a disc instead, give an average with `--mvc-combined-bitrate` and two passes.
 
 Every option given explicitly overrides a preset, with a warning when the result leaves the format. Without a preset nothing is limited.
 
@@ -293,7 +313,7 @@ For players that can do more, or files that never go on a disc:
 | `-MaxBitrate`, `-BufSize` | Video peak (kb/s) and buffer (kbit) of both eyes; replace those of the target |
 | `-DiscRate` | Read rate of everything together in kb/s; replaces that of the target |
 | `-Split auto\|even\|1-99` | How the eyes share the peak |
-| `-Crf`, `-TargetBitrate`, `-TwoPass`, `-Preset` | Quality or average bitrate, as in x264 |
+| `-Crf`, `-Preset`, `-TargetBitrate`, `-TwoPass` | [Quality, speed](#quality-speed-and-limits) or average bitrate, as in x264. Without them the encoder's preset decides: CRF 18, `slower` |
 | `-Format` | 3D layout, when the file name does not tell, see below |
 | `-SwapEyes` | The input has the right eye first. Set by itself when the file name says `rl`; `-SwapEyes:$false` keeps the order |
 | `-IgnoreSar` | Ignore the source's pixel aspect |
@@ -318,6 +338,7 @@ For players that can do more, or files that never go on a disc:
 What it does besides calling the encoder:
 
 - **Picture:** scales each eye into 1920x1080 or 1280x720 with the right proportions and black bars.
+- **Color:** converts full range (0-255) and BT.601 to what a disc has, BT.709 in the limited range (16-235), and labels it so. HDR and BT.2020 sources are refused: convert them first.
 - **Frame rate:** picks one the 3D format has. 24 fps and 60 fps sources play 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
 - **Sources above 24 fps:** the 3D format has 1920x1080 at 23.976 fps only. `-HighFps 720p` keeps every picture at 1280x720. `drop` and `blend` keep 1920x1080: `drop` leaves pictures out (sharp, less even motion), `blend` averages them (even motion, softer where things move). Without the option the script asks before it starts; when nobody can answer, as in a scheduled job, it stops and says so.
 - **Sound and subtitles:** copies what a disc can hold, converts other sound to AC-3 640 kb/s, and has text subtitles drawn as pictures.
