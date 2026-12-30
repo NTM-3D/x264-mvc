@@ -19,6 +19,16 @@
 .PARAMETER SwapEyes
   The input has the right eye first (left or top half, or first picture): exchange the eyes, so that the output has the
   usual order. Set by itself when the file name says rl; -SwapEyes:$false keeps the order of the input.
+.PARAMETER InputFile
+  The 3D video file: side by side, top/bottom or frame by frame.
+.PARAMETER OutDir
+  Folder for the result (default: that of the input).
+.PARAMETER EyeHeight
+  Lines per eye: 1080 (default) or 720.
+.PARAMETER Fps
+  Output frame rate, such as 24000/1001, 50 or 60000/1001. auto (default) picks one the 3D format has.
+.PARAMETER IgnoreSar
+  Ignore the pixel aspect the source states, for files that state a wrong one.
 .PARAMETER Output
   iso (default, needs tsMuxeR) or mvc (raw Annex B MVC stream).
 .PARAMETER Name
@@ -32,8 +42,14 @@
 .PARAMETER Preset
   How hard the encoder works, as in x264: medium, slower, veryslow ... Slower gives a smaller file at the same quality.
   Default: that of the encoder's Blu-ray 3D preset, slower.
+.PARAMETER TargetBitrate
+  Average of both eyes in kb/s instead of a quality.
+.PARAMETER TwoPass
+  Encode twice, to spread the bits of -TargetBitrate better.
 .PARAMETER MaxBitrate
   Video peak of both eyes in kb/s (default 40000, or 60000 with -Target max); any value you give is used as is.
+.PARAMETER BufSize
+  Buffer of both eyes in kbit (default 20000).
 .PARAMETER Split
   How the eyes share the peak: auto (each gets what its content needs), even, or a fixed percentage for the base view.
 .PARAMETER DiscRate
@@ -51,6 +67,14 @@
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
+.PARAMETER X264
+  Use this x264.exe instead of the one found or downloaded.
+.PARAMETER FfmpegDir
+  Folder with ffmpeg.exe and ffprobe.exe to use.
+.PARAMETER TsMuxer
+  Use this tsMuxeR.exe instead of the one downloaded.
+.PARAMETER KeepTemp
+  Keep the temporary files.
 .PARAMETER X264Args
   Extra x264 options, added last so that they override everything the script sets.
 #>
@@ -90,7 +114,7 @@ if ($null -ne $SubDepth -and [math]::Abs($SubDepth) -gt 127) { throw '-SubDepth 
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-SwapEyes] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-Name file]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-SubDepth -127..127] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB_RL.mp4) unless -Format is given.'
     exit

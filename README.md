@@ -298,6 +298,7 @@ Everything in this chapter is done by the script, not by the encoder. It needs `
 .\encode-mvc.ps1 clip60.fsbs.mp4 -HighFps blend                  # 60 fps source, stay at 1920x1080
 .\encode-mvc.ps1 movie.mkv -Format ftab -Output mvc              # name the layout; only the video stream
 .\encode-mvc.ps1 movie.full_tab.mkv -TwoPass -TargetBitrate 25000
+.\encode-mvc.ps1 movie.htab.mkv -SubDepth 12                     # subtitles 12 pixels in front of the screen
 ```
 
 For players that can do more, or files that never go on a disc:
