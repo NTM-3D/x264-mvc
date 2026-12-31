@@ -109,11 +109,14 @@ public static class Bd3dPacer
             List<long>[] decoded = new List<long>[] { new List<long>(), new List<long>() };
             List<int>[] size = new List<int>[] { new List<int>(), new List<int>() };  // packets of each picture
             int clip = 0;
+            // Count first, so that the arrays never have to grow: that took twice their size.
+            long[] total = new long[2];
+            Scan(f, false, delegate(byte[] b, int o) { clip = ClipOf(b, o, clip); total[clip] += 32; return false; });
+            time[0] = total[0] > 0 ? new long[total[0]] : null; time[1] = total[1] > 0 ? new long[total[1]] : null;
+            clip = 0;
             Scan(f, false, delegate(byte[] b, int o)
             {
                 clip = ClipOf(b, o, clip);
-                if (time[clip] == null) time[clip] = new long[1 << 16];
-                if (count[clip] + 32 > time[clip].Length) Array.Resize(ref time[clip], time[clip].Length + Math.Max(1 << 16, time[clip].Length / 2));
                 for (int p = o; p < o + Unit; p += Packet)
                 {
                     long t = Stamp(b, p) + wrap[clip];
