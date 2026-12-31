@@ -126,7 +126,7 @@ if (-not $InputFile) {
 
 # Limits of the two targets (BDA white paper 2.B, July 2011, chapter 6 and Annex A.4). In 'disc' the total is what
 # one clip may have there; 'max' uses the higher total for both clips.
-$limits = if ($Target -eq 'max') { @{ Video = 60000; Buffer = 20000; Rate = 64000 } } else { @{ Video = 40000; Buffer = 20000; Rate = 48000 } }
+$limits = if ($Target -eq 'max') { @{ Video = 60000; Most = 60000; Buffer = 20000; Rate = 64000 } } else { @{ Video = 40000; Most = 48000; Buffer = 20000; Rate = 48000 } }
 $userPeak = $MaxBitrate -gt 0
 if (-not $userPeak) { $MaxBitrate = $limits.Video }
 if ($BufSize -le 0) { $BufSize = $limits.Buffer }
@@ -459,49 +459,9 @@ switch ($layout.Layout) {
 Write-Host ("Input : {0}x{1} (SAR {2:N3}), {3:N3} fps" -f $srcW, $srcH, $sar, $srcFps)
 Write-Host ("Format: {0}{1}, eye DAR {2:N3} -> fitted {3}x{4} in {5}x{6}, packed {7}, {8} fps" -f $(if ($layout.Full) { 'full ' } else { 'half ' }), $layout.Layout, $dar, $fitW, $fitH, $canvasW, $canvasH, $res, $fpsX264)
 
-# Read rate: only the total counts, both views, audio and transport overhead together. tsMuxeR can cap each view's
-# clip on its own only, so each may use the whole rate there, and Bd3dPacer.cs then holds the sum of both.
-$audioKbps = 0
-$audioProbe = & $ffprobe -v error -select_streams a -show_entries stream=codec_name,profile,bit_rate -of json "$inputFull" | ConvertFrom-Json
-foreach ($a in @($audioProbe.streams | Where-Object { $_ })) {
-    if ($slow) { $audioKbps += 640 }
-    elseif ($a.codec_name -in @('truehd', 'mlp')) { $audioKbps += 8640 }  # with its AC-3 part
-    elseif ($a.profile -match 'DTS-HD') { $audioKbps += 6000 }
-    elseif ($a.codec_name -match '^(ac3|eac3|dts|pcm)' -and $a.bit_rate -match '^[0-9]+$') { $audioKbps += [int]([double]$a.bit_rate / 1000) }
-    elseif ($a.codec_name -match '^(dts|pcm)') { $audioKbps += 6000 }
-    else { $audioKbps += 640 }
-}
-$tsOverhead = 1.04
-$videoRoom = [int][math]::Floor(($DiscRate - 800 - $audioKbps) / $tsOverhead)
 $presetArgs = "$(if ($Target -eq 'max') { '--mvc-bluray3d-max' } else { '--mvc-bluray3d' }) --keyint $keyint"
-$rateArgs = ''
-if ($NoLimits) {
-    $muxLimit = ''
-    # Without limits there is no Blu-ray 3D preset, so its speed and quality are given here.
-    $presetArgs = "--preset slower --crf 14 --mvc --aud --slices 4 --bframes 3 --ref 4 --keyint $keyint"
-}
-elseif (-not $userPeak -and $MaxBitrate -gt $videoRoom) {
-    $MaxBitrate = [math]::Max(8000, $videoRoom)
-    Write-Warning "Video peak set to $MaxBitrate kb/s to make room for audio; -MaxBitrate overrides this."
-}
-if (-not $NoLimits -or $userPeak) {
-    $needed = [int][math]::Ceiling($MaxBitrate * $tsOverhead + $audioKbps + 800)
-    # The preset knows its own limits; only others are passed on.
-    if ($Split -ne 'auto') { $rateArgs += " --mvc-split $Split" }
-    if ($NoLimits -or $MaxBitrate -ne $limits.Video) { $rateArgs += " --mvc-combined-vbv-maxrate $MaxBitrate" }
-    if ($NoLimits -or $BufSize -ne $limits.Buffer) { $rateArgs += " --mvc-combined-vbv-bufsize $BufSize" }
-    if (-not $NoLimits -and $MaxBitrate -gt $videoRoom) {
-        $DiscRate = $needed
-        Write-Warning "A video peak of $MaxBitrate kb/s needs a read rate of $needed kb/s, above the $($limits.Rate) of -Target $Target."
-    }
-    # One clip may use the whole rate, up to 48 Mb/s; the pacer sets the final times, so this cap makes nothing late.
-    $clipRate = if ($DiscRate -le 64000) { [math]::Min($DiscRate, 48000) } else { $DiscRate }
-    $muxLimit = if ($NoLimits) { '' } else { "--maxbitrate=$clipRate" }
-    # tsMuxeR sends pictures 500 ms ahead, which can overfill the player's 30 Mbit buffer.
-    if ($muxLimit) { $muxLimit += ' --vbv-len=300' }
-    Write-Host "Video peak $MaxBitrate kb/s, buffer $BufSize kbit, audio $audioKbps kb/s"
-}
-else { Write-Host 'No bitrate limits' }
+# Without limits there is no Blu-ray 3D preset, so its speed and quality are given here.
+if ($NoLimits) { $presetArgs = "--preset slower --crf 14 --mvc --aud --slices 4 --bframes 3 --ref 4 --keyint $keyint" }
 
 if (-not $OutDir) { $OutDir = Split-Path -Parent $inputFull }
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
@@ -542,7 +502,7 @@ try {
         $inputFwd = $inputFull -replace '\\', '/'
         $mvcFwd = $mvcTemp -replace '\\', '/'
         $metaPath = Join-Path $temp 'remux.meta'
-        $metaLines = @("MUXOPT --blu-ray $muxLimit")
+        $metaLines = @('MUXOPT --blu-ray')  # completed below, with the read rate
         # The preset writes every message itself; tsMuxeR would only replace them with other values.
         $insert = if ($NoLimits -and -not $subPlane) { ', insertSEI' } else { '' }
         # tsMuxeR numbers a combined AVC/MVC track's MVC part 1 and its AVC part 2.
@@ -552,12 +512,20 @@ try {
         $audioFilter = "aresample=48000,$(if ($slow) { 'asetrate=47952,' })aresample=48000:async=1:first_pts=0"
         $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_LPCM'
         # Everything that has to be converted, read from the source in one go for each kind.
-        $retime = @(if ($slow) { $tracks | Where-Object { $_.Codec -match '^S_' -and ([int]$_.Id - 1) -in $subs } })
+        # Text subtitles go to tsMuxeR as files: only there it draws lines that overlap in time together. Out of an MKV it
+        # writes the second one after the first has ended, up to seconds late.
+        $retime = @($tracks | Where-Object { ([int]$_.Id - 1) -in $subs -and $_.Codec -match '^S_' -and ($slow -or $_.Codec -match '^S_TEXT') })
         $convert = @($tracks | Where-Object { $_.Codec -match '^A_' -and ($slow -or ($_.Codec -notmatch "^($bdAudio)" -and -not ($_.Codec -eq 'A_MLP' -and $_.Type -eq 'TRUE-HD'))) })
-        $subArgs = @($retime | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") })
+        $subArgs = @($retime | ForEach-Object {
+            $index = [int]$_.Id - 1
+            $codec = ($subStreams | Where-Object { [int]$_.index -eq $index }).codec_name
+            if ($_.Codec -notmatch '^S_TEXT') { '-map', "0:$index", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") }
+            else { '-map', "0:$index", '-c:s', $(if ($codec -eq 'subrip') { 'copy' } else { 'srt' }), (Join-Path $temp "subs_$($_.Id).srt") }
+        })
         $audioArgs = @($convert | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-af', $audioFilter, '-c:a', 'ac3', '-b:a', '640k', '-ac', '6', (Join-Path $temp "audio_$($_.Id).ac3") })
         $ErrorActionPreference = 'Continue'
-        if ($retime) { & $ffmpeg -v error -y -itsscale 1.001 -i $inputFull @subArgs 2>&1 | Out-Host }
+        $stretch = @(if ($slow) { '-itsscale', '1.001' })
+        if ($retime) { & $ffmpeg -v error -y @stretch -i $inputFull @subArgs 2>&1 | Out-Host }
         if ($convert) { & $ffmpeg -v error -y -i $inputFull @audioArgs 2>&1 | Out-Host }
         $ErrorActionPreference = $prevEap
         foreach ($t in $tracks) {
@@ -569,6 +537,16 @@ try {
                 # tsMuxeR draws text as pictures and needs the picture size for that. Its own letters are tiny and touch the edge.
                 if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux, font-name=Arial, font-size=$([int]($canvasH / 20)), font-border=3, bottom-offset=$([int]($canvasH / 22))" }
                 if ($subPlane) { $lang += ', 3d-plane=0' }
+            }
+            if ($t.Codec -match '^S_TEXT') {
+                $srt = Join-Path $temp "subs_$($t.Id).srt"
+                $text = if (Test-Path -LiteralPath $srt) { [System.IO.File]::ReadAllText($srt) } else { '' }
+                if (-not $text.Trim()) { Write-Warning "Subtitle track $($t.Id) is empty and left out."; continue }
+                # The styles of ASS and others are not drawn. The mark at the start tells tsMuxeR that the text is UTF-8.
+                if (($subStreams | Where-Object { [int]$_.index -eq [int]$t.Id - 1 }).codec_name -ne 'subrip') { $text = $text -replace '</?font[^>]*>', '' }
+                [System.IO.File]::WriteAllText($srt, $text, (New-Object System.Text.UTF8Encoding($true)))
+                $metaLines += "S_TEXT/UTF8, $($srt -replace '\\', '/')$lang"
+                continue
             }
             if ($t.Codec -match '^S_' -and $slow) {
                 # Copied with its times stretched like the picture.
@@ -605,14 +583,19 @@ try {
         }
     }
 
-    # What the disc has left for the video. Sound and subtitles are packed the way they go on the disc and measured, so
-    # that nothing about them is guessed. The rest was measured on finished discs: the packets of a disc add 192/184 to the
-    # video and about 100 bytes to each picture, its tables take 92 kB per second, and the file system 10 MB at most.
-    if ($discBytes) {
-        if ($duration -le 0) { throw 'The length of the source is unknown, so its share of a disc cannot be worked out.' }
-        $seconds = $duration * $(if ($slow) { 1.001 } else { 1 })
-        $others = 0
-        if ($metaLines.Count -gt 3) {
+    # Sound and subtitles are packed the way they go on the disc and measured, so that nothing about them is guessed. The
+    # rest was measured on finished discs: the packets of a disc add 192/184 to the video and about 100 bytes to each
+    # picture, and its tables take 92 kB per second. A player reads 188 of the 192 bytes.
+    $around = 92000 + 2 * 100 * $fpsMap[$fpsKey].Val
+    $aroundKbps = $around * 8 / 1000 * 188 / 192
+    $others = 0
+    $limited = -not $NoLimits -or $userPeak
+    if ($limited -or $discBytes) {
+        Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs') -IgnoreWarnings
+        $room = $DiscRate - $aroundKbps - $(if ($DiscRate -gt 48000) { [Bd3dPacer]::Allowance } else { 0 })
+        $viewRoom = 48000 - $aroundKbps
+        if ($Output -eq 'iso' -and $metaLines.Count -gt 3) {
+            Write-Host 'Measuring sound and subtitles ...'
             $othersMeta = Join-Path $temp 'others.meta'
             $othersFile = Join-Path $temp 'others.m2ts'
             [System.IO.File]::WriteAllText($othersMeta, ((@('MUXOPT') + ($metaLines | Select-Object -Skip 3)) -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
@@ -622,9 +605,46 @@ try {
             $ErrorActionPreference = $prevEap
             if ($othersExit -ne 0 -or -not (Test-Path -LiteralPath $othersFile)) { $failed = $true; throw "Measuring sound and subtitles failed: $(($othersLog | Select-Object -Last 3) -join ' '). Files kept in $temp" }
             $others = (Get-Item -LiteralPath $othersFile).Length
+            $room = [Bd3dPacer]::RoomForVideo($othersFile, $room)
+            $viewRoom = [Bd3dPacer]::RoomForVideo($othersFile, $viewRoom)
             Remove-Item -LiteralPath $othersFile
         }
-        $around = $others + 1e7 + $seconds * (92000 + 2 * 100 * $fpsMap[$fpsKey].Val)
+    }
+
+    # Read rate: only the total counts, both views, sound, subtitles and overhead together. The video peak is what the
+    # busiest stretch of sound and subtitles leaves. tsMuxeR can cap each view's clip on its own only, so each may use the
+    # whole rate there, and Bd3dPacer.cs then holds the sum of both.
+    $rateArgs = ''
+    if ($limited) {
+        $videoRoom = [int][math]::Floor($room * 184 / 188)
+        if (-not $userPeak -and $Output -eq 'iso') {
+            $MaxBitrate = [math]::Min($limits.Most, $videoRoom)
+            if ($MaxBitrate -lt 8000) { throw "Sound and subtitles leave only $videoRoom kb/s for the video. Use a source with fewer tracks." }
+        }
+        # The preset knows its own limits; only others are passed on.
+        if ($Split -ne 'auto') { $rateArgs += " --mvc-split $Split" }
+        if ($NoLimits -or $MaxBitrate -ne $limits.Video) { $rateArgs += " --mvc-combined-vbv-maxrate $MaxBitrate" }
+        if ($NoLimits -or $BufSize -ne $limits.Buffer) { $rateArgs += " --mvc-combined-vbv-bufsize $BufSize" }
+        # The clip of the first view carries the sound and subtitles too, and may have 48 Mb/s.
+        $viewMost = [int][math]::Floor($viewRoom * 184 / 188)
+        if (-not $userPeak -and $viewMost -lt [math]::Min(40000, $MaxBitrate)) { $rateArgs += " --vbv-maxrate $viewMost" }
+        if ($MaxBitrate -gt $videoRoom) {
+            $DiscRate = [int][math]::Ceiling($DiscRate + ($MaxBitrate - $videoRoom) * 188 / 184)
+            if (-not $NoLimits) { Write-Warning "A video peak of $MaxBitrate kb/s needs a read rate of $DiscRate kb/s, above the $($limits.Rate) of -Target $Target." }
+        }
+        # One clip may use the whole rate, up to 48 Mb/s; the pacer sets the final times, so this cap makes nothing late.
+        $clipRate = if ($DiscRate -le 64000) { [math]::Min($DiscRate, 48000) } else { $DiscRate }
+        # tsMuxeR sends pictures 500 ms ahead, which can overfill the player's 30 Mbit buffer.
+        if ($Output -eq 'iso' -and -not $NoLimits) { $metaLines[0] += " --maxbitrate=$clipRate --vbv-len=300" }
+        Write-Host "Video peak $MaxBitrate kb/s, buffer $BufSize kbit"
+    }
+    else { Write-Host 'No bitrate limits' }
+
+    # What the disc has left for the video; its file system takes 10 MB at most.
+    if ($discBytes) {
+        if ($duration -le 0) { throw 'The length of the source is unknown, so its share of a disc cannot be worked out.' }
+        $seconds = $duration * $(if ($slow) { 1.001 } else { 1 })
+        $around = $others + 1e7 + $seconds * $around
         # Two passes came out up to 3 % over the target in tests; 7 % margin keeps it to one round.
         $videoRoomBytes = ($discBytes * 0.93 - $around) * 184 / 192
         $videoMostBytes = ($discBytes * 0.998 - $around) * 184 / 192
@@ -731,11 +751,13 @@ try {
         try {
             Add-Type -Path (Join-Path $root 'tools\Bd3dPacer.cs') -IgnoreWarnings
             $pace = [Bd3dPacer]::Run($finalIso, $DiscRate, $clipRate)
+            # A peak of your own is your choice; otherwise a player could run out of room, and the disc is not valid.
+            if ($pace.StoredMbit -gt 30 -and -not $userPeak) { throw ("A player would have to store {0:N1} Mbit of a view, and has room for 30. The video is kept in $temp" -f $pace.StoredMbit) }
         }
         catch { $failed = $true; Remove-Item -LiteralPath $finalIso -ErrorAction SilentlyContinue; throw }
         Write-Host ("Read rate held to {0} kb/s for both eyes together; {1:P1} of the packets sent earlier, by at most {2:N0} ms (start {3:N0} ms)" -f $DiscRate, ($pace.Moved / $pace.Packets), $pace.LargestShiftMs, $pace.StartShiftMs)
         Write-Host ("A player stores up to {0:N1} of 30 Mbit of each view" -f $pace.StoredMbit)
-        if ($pace.StoredMbit -gt 30) { Write-Warning 'This is more than a Blu-ray 3D player has to have. Lower -MaxBitrate, or keep fewer audio tracks.' }
+        if ($pace.StoredMbit -gt 30) { Write-Warning 'This is more than a Blu-ray 3D player has to have. Lower -MaxBitrate.' }
     }
     (Get-Content (Join-Path $temp 'encode.log') -ErrorAction SilentlyContinue) -match 'kb/s total' | Out-Host
     Write-Host "Created $finalIso"

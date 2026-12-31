@@ -13,7 +13,10 @@ public static class Bd3dPacer
 {
     const int Unit = 6144, Packet = 192;
     const long ClockDistance = 97 * 27000;  // at most 100 ms are allowed between two clock references
+    const long ClockMargin = 20 * 27000;    // this close to that distance, the clock references decide
     const long Lead = 300 * 27000;          // a picture is complete this long before it is due
+
+    public const double Allowance = 3008;    // kb/s that a total above the rate of one clip gives up, see below
 
     public sealed class Result
     {
@@ -94,6 +97,43 @@ public static class Bd3dPacer
         }
     }
 
+    // The highest constant rate for the packets of the video, in kb/s, next to the sound and subtitles of this M2TS file:
+    // where they need the most, no more than 5 Mbit have to be sent before their time.
+    public static double RoomForVideo(string path, double totalKbps)
+    {
+        List<double> kbit = new List<double>();
+        Dictionary<int, int> second = new Dictionary<int, int>();
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16))
+        {
+            Scan(f, false, delegate(byte[] b, int o)
+            {
+                for (int p = o; p < o + Unit; p += Packet)
+                {
+                    int pid = ((b[p + 5] & 31) << 8) | b[p + 6], at;
+                    if (pid < 0x1100 || pid >= 0x1fff) continue;
+                    long stamp = (b[p + 5] & 0x40) != 0 ? PesTime(b, p) : -1;
+                    if (stamp >= 0) second[pid] = (int)(stamp / 90000);
+                    if (!second.TryGetValue(pid, out at)) continue;
+                    while (kbit.Count <= at) kbit.Add(0);
+                    kbit[at] += 1.504;
+                }
+                return false;
+            });
+        }
+        double low = 0, high = totalKbps;
+        for (int i = 0; i < 40; i++)
+        {
+            double video = (low + high) / 2, ahead = 0, most = 0;
+            for (int k = kbit.Count - 1; k >= 0; k--)
+            {
+                ahead = Math.Max(0, ahead + kbit[k] + video - totalKbps);
+                most = Math.Max(most, ahead);
+            }
+            if (most > 5000) high = video; else low = video;
+        }
+        return low;
+    }
+
     public static Result Run(string path, double totalKbps, double clipKbps)
     {
         Result r = new Result();
@@ -150,11 +190,21 @@ public static class Bd3dPacer
 
             long[] first = new long[] { time[0][0], time[1][0] };
             // Schedule from the end, every packet as late as allowed: not later than the muxer put it, than
-            // its picture is due, or than the total rate permits. Where both clips compete, the one closer to
-            // exceeding the largest distance between two clock references goes first.
+            // its picture is due, or than the total rate permits. Where both clips compete, the one that is due
+            // later goes first, so that both share what has to be sent early. Near the largest distance between
+            // two clock references it is the one closer to that.
             long gap = (long)Math.Ceiling(27e6 * 1504 / (totalKbps * 1000));
             long single = (long)Math.Ceiling(27e6 * 1504 / (clipKbps * 1000));
             long[] own = new long[] { single, single };
+            // A total above the rate of one clip holds on average: a fixed distance between the packets of both, next to
+            // the one inside each clip, would let far less through. They may be 500 packets ahead of an average that is
+            // lower by as much, so that no quarter of a second has more than the total.
+            long burst = 0;
+            if (gap < single)
+            {
+                gap = (long)Math.Ceiling(27e6 * 1504 / ((totalKbps - Allowance) * 1000));
+                burst = 500 * gap;
+            }
             const long far = long.MaxValue / 4;
             // A packet that the muxer wrote after it was due, as a subtitle now and then, takes all packets before it along
             // and leaves a time without clock references behind. The clock references after it then come earlier, one
@@ -176,10 +226,14 @@ public static class Bd3dPacer
                         int toClock = mark[c] >= 0 && n >= 0 ? n - clocks[c][mark[c]] : 0;
                         urgent[c] = n < 0 ? long.MinValue : clock[c] - ClockDistance + toClock * own[c];
                     }
-                    long slot = Math.Min(now - gap, Math.Max(latest[0], latest[1]));
-                    int pick = latest[0] < slot ? 1 : latest[1] < slot ? 0 : urgent[0] >= urgent[1] ? 0 : 1;
+                    long slot = Math.Min(now - gap + burst, Math.Max(latest[0], latest[1]));
+                    bool tight = Math.Max(urgent[0], urgent[1]) > slot - ClockMargin;
+                    int pick = latest[0] < slot ? 1 : latest[1] < slot ? 0
+                             : tight ? (urgent[0] >= urgent[1] ? 0 : 1)
+                             : time[0][left[0]] >= time[1][left[1]] ? 0 : 1;
                     int k = left[pick]--;
-                    time[pick][k] = next[pick] = now = slot;
+                    time[pick][k] = next[pick] = slot;
+                    now = Math.Min(now - gap, slot);
                     if (mark[pick] >= 0 && clocks[pick][mark[pick]] == k) { clock[pick] = slot; mark[pick]--; }
                     r.Packets++;
                 }
