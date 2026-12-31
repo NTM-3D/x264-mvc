@@ -68,7 +68,8 @@
 .PARAMETER SubDepth
   Depth of the subtitles, from -127 to 127: positive is in front of the screen, negative behind it, in pixels per eye;
   0 leaves them on the screen. Without it the script asks when the source has any. Text and image subtitles (PGS) of the
-  size of the disc picture are used; those that cannot work on a disc are left out, and the script names them.
+  shape of the disc picture are used, images of another size are scaled; those that cannot work on a disc are left out,
+  and the script names them.
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
@@ -375,6 +376,7 @@ if (-not $NoLimits -and $EyeHeight -notin 720, 1080) { Write-Warning "$EyeHeight
 
 # Subtitles: the disc draws them flat and moves them by the depth of a 3D plane, which the encoder writes.
 $subs = @()
+$scaled = @()  # image tracks of the shape of the disc picture, but of another size
 if ($Output -eq 'iso') {
     $subProbe = & $ffprobe -v error -select_streams s -show_entries stream=index,codec_name:stream_tags=title,language -of json "$inputFull" | ConvertFrom-Json
     $subStreams = @($subProbe.streams | Where-Object { $_ })
@@ -392,11 +394,17 @@ if ($Output -eq 'iso') {
     }
     foreach ($t in $subStreams) {
         $label = "$($t.index + 1)$(if ($t.tags.language) { " $($t.tags.language)" })$(if ($t.tags.title) { " '$($t.tags.title)'" })"
+        $size = if ($pgsSize[[int]$t.index]) { $pgsSize[[int]$t.index] -split 'x' }
         $why = if ($t.codec_name -notin 'subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text', 'hdmv_pgs_subtitle') { "a disc cannot hold $($t.codec_name)" }
         elseif ($t.tags.title -match '(?<![a-z0-9])3D(?![a-z0-9])') { 'made for 3D files, it would show twice on a disc' }
-        elseif ($pgsSize[[int]$t.index] -and $pgsSize[[int]$t.index] -ne "${canvasW}x$canvasH") { "images for $($pgsSize[[int]$t.index]), the disc has ${canvasW}x$canvasH" }
+        elseif ($size -and [int]$size[0] * $canvasH -ne [int]$size[1] * $canvasW) { "images for $($size -join 'x'), another shape than the ${canvasW}x$canvasH of the disc" }
         elseif ($subs.Count -eq 32) { 'a disc has room for 32' }
-        if ($why) { Write-Warning "Subtitle track $label left out: $why." } else { $subs += [int]$t.index }
+        if ($why) { Write-Warning "Subtitle track $label left out: $why."; continue }
+        $subs += [int]$t.index
+        if ($size -and [int]$size[1] -ne $canvasH) {
+            $scaled += [int]$t.index
+            Write-Host "Subtitle track $label is scaled from $($size -join 'x') to ${canvasW}x$canvasH."
+        }
     }
 }
 if ($subs -and $null -eq $SubDepth) {
@@ -516,12 +524,13 @@ try {
         # Everything that has to be converted, read from the source in one go for each kind.
         # Text subtitles go to tsMuxeR as files: only there it draws lines that overlap in time together. Out of an MKV it
         # writes the second one after the first has ended, up to seconds late.
-        $retime = @($tracks | Where-Object { ([int]$_.Id - 1) -in $subs -and $_.Codec -match '^S_' -and ($slow -or $_.Codec -match '^S_TEXT') })
+        $retime = @($tracks | Where-Object { ([int]$_.Id - 1) -in $subs -and $_.Codec -match '^S_' -and ($slow -or $_.Codec -match '^S_TEXT' -or ([int]$_.Id - 1) -in $scaled) })
         $convert = @($tracks | Where-Object { $_.Codec -match '^A_' -and ($slow -or ($_.Codec -notmatch "^($bdAudio)" -and -not ($_.Codec -eq 'A_MLP' -and $_.Type -eq 'TRUE-HD'))) })
         $subArgs = @($retime | ForEach-Object {
             $index = [int]$_.Id - 1
             $codec = ($subStreams | Where-Object { [int]$_.index -eq $index }).codec_name
-            if ($_.Codec -notmatch '^S_TEXT') { '-map', "0:$index", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") }
+            if ($index -in $scaled) { '-map', "0:$index", '-c', 'copy', (Join-Path $temp "images_$($_.Id).sup") }
+            elseif ($_.Codec -notmatch '^S_TEXT') { '-map', "0:$index", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") }
             else { '-map', "0:$index", '-c:s', $(if ($codec -eq 'subrip') { 'copy' } else { 'srt' }), (Join-Path $temp "subs_$($_.Id).srt") }
         })
         $audioArgs = @($convert | ForEach-Object { '-map', "0:$([int]$_.Id - 1)", '-af', $audioFilter, '-c:a', 'ac3', '-b:a', '640k', '-ac', '6', (Join-Path $temp "audio_$($_.Id).ac3") })
@@ -548,6 +557,16 @@ try {
                 if (($subStreams | Where-Object { [int]$_.index -eq [int]$t.Id - 1 }).codec_name -ne 'subrip') { $text = $text -replace '</?font[^>]*>', '' }
                 [System.IO.File]::WriteAllText($srt, $text, (New-Object System.Text.UTF8Encoding($true)))
                 $metaLines += "S_TEXT/UTF8, $($srt -replace '\\', '/')$lang"
+                continue
+            }
+            if (([int]$t.Id - 1) -in $scaled) {
+                $images = Join-Path $temp "images_$($t.Id).sup"
+                $sup = Join-Path $temp "subs_$($t.Id).sup"
+                # The number of the frame rate in H.264 on a disc.
+                $rateCode = switch ([math]::Round($fpsMap[$fpsKey].Val, 2)) { 23.98 { 1 } 24 { 2 } 25 { 3 } 29.97 { 4 } 50 { 6 } 59.94 { 7 } default { 8 } }
+                try { Add-Type -Path (Join-Path $root 'tools\PgsScaler.cs') -IgnoreWarnings; [void][PgsScaler]::Run($images, $sup, $canvasW, $canvasH, $rateCode) }
+                catch { $failed = $true; throw "Scaling subtitle track $($t.Id) failed: $($_.Exception.Message). Files kept in $temp" }
+                $metaLines += "$($t.Codec), $($sup -replace '\\', '/')$lang"
                 continue
             }
             if ($t.Codec -match '^S_' -and $slow) {
