@@ -194,7 +194,7 @@ x264 --mvc --mvc-inter-b --bluray-compat --aud --pic-struct \
   --vbv-maxrate 40000 --vbv-bufsize 20000 \
   --mvc-dependent-vbv-maxrate 40000 --mvc-dependent-vbv-bufsize 20000 \
   --mvc-combined-vbv-maxrate 40000 --mvc-combined-vbv-bufsize 20000 \
-  --fps 24000/1001 --mvc-layout tb --preset slower --crf 14 -o movie.mvc top-bottom.y4m
+  --fps 24000/1001 --mvc-layout tb --preset slower --crf 4 -o movie.mvc top-bottom.y4m
 ```
 
 and `--mvc-bluray3d-max` is:
@@ -205,7 +205,7 @@ x264 --mvc --mvc-inter-b --bluray-compat --aud --pic-struct \
   --vbv-maxrate 40000 --vbv-bufsize 20000 \
   --mvc-dependent-vbv-maxrate 40000 --mvc-dependent-vbv-bufsize 20000 \
   --mvc-combined-vbv-maxrate 60000 --mvc-combined-vbv-bufsize 20000 \
-  --fps 24000/1001 --mvc-layout tb --preset slower --crf 14 -o movie.mvc top-bottom.y4m
+  --fps 24000/1001 --mvc-layout tb --preset slower --crf 4 -o movie.mvc top-bottom.y4m
 ```
 
 Only the frame rate, the layout and the files are not part of a preset.
@@ -213,7 +213,7 @@ Only the frame rate, the layout and the files are not part of a preset.
 | Option | Why |
 | --- | --- |
 | `--level 4.1`, `--slices 6` | Required by the format |
-| `--preset slower`, `--crf 14` | Speed and quality, see below |
+| `--preset slower`, `--crf 4` | Speed and quality, see below |
 | `--bframes 3`, `--ref 3` | The most it allows: both views together may keep 6 pictures |
 | `--keyint 24` | One second, the longest it allows: 60 at 59.94 fps, 50 at 50 |
 | `--weightp 1` | The strongest weighted prediction of x264's Blu-ray mode. With `--preset ultrafast` it stays 0 |
@@ -232,18 +232,18 @@ Only the frame rate, the layout and the files are not part of a preset.
 | `--preset` | **How hard the encoder works.** Slower gives a smaller file at about the same quality, or a better picture at the same bitrate |
 | Peak and buffer | **The ceiling** a player can read. It only cuts in where a scene would need more |
 
-The presets use `--preset slower --crf 14` instead of x264's `medium` and 23. Bitrate and SSIM on four seconds of a 1080p animated film with `--mvc-bluray3d`:
+The presets use `--preset slower --crf 4` instead of x264's `medium` and 23: the video uses the bitrate the peak allows. A higher `--crf` makes a smaller file. Bitrate and SSIM on four seconds of a 1080p animated film with `--mvc-bluray3d`:
 
 | `--crf` | Both views, average | SSIM of the first view |
 | --- | --- | --- |
 | 23 | 5.2 Mb/s | 18.2 dB |
 | 18 | 10.7 Mb/s | 20.0 dB |
 | 16 | 14.8 Mb/s | 20.7 dB |
-| **14** | **20.9 Mb/s** | **21.5 dB** |
+| 14 | 20.9 Mb/s | 21.5 dB |
 | 12 | 30.1 Mb/s | 22.3 dB |
 | 10 | 40 Mb/s, at the limit | 23.2 dB |
 
-Other films need more or less for the same quality. To fill a disc instead, give an average with `--mvc-combined-bitrate` and two passes.
+Other films need more or less for the same quality. For an average bitrate, use `--mvc-combined-bitrate` and two passes; the script does that by default.
 
 Every option given explicitly overrides a preset, with a warning when the result leaves the format. Without a preset nothing is limited.
 
@@ -300,7 +300,8 @@ The ISO is written next to the video. The first run needs the internet, for ffmp
 
 ```powershell
 .\encode-mvc.ps1 movie.full_tab.mkv -OutDir out                  # a disc: 48 Mb/s for everything
-.\encode-mvc.ps1 movie.full_tab.mkv -Target max -Crf 10          # the most the format allows: 64 Mb/s
+.\encode-mvc.ps1 movie.full_tab.mkv -Target max                  # the most the format allows: 64 Mb/s
+.\encode-mvc.ps1 movie.full_tab.mkv -Crf 14                      # a smaller file
 .\encode-mvc.ps1 movie.full_tab.mkv -Target max -MaxBitrate 48000 # in between, deblocking stays on
 .\encode-mvc.ps1 movie.hsbs.mp4 -EyeHeight 720                   # 1280x720 per eye
 .\encode-mvc.ps1 clip60.fsbs.mp4 -HighFps blend                  # 60 fps source, stay at 1920x1080
@@ -321,11 +322,11 @@ For players that can do more, or files that never go on a disc:
 | Parameter | Meaning |
 | --- | --- |
 | `-Target disc\|max` | The limits: `disc` (default) uses `--mvc-bluray3d` and 48 Mb/s for everything, `max` uses `--mvc-bluray3d-max` and 64 Mb/s |
-| `-MaxBitrate`, `-BufSize` | Video peak (kb/s) and buffer (kbit) of both eyes; replace those of the target |
+| `-MaxBitrate`, `-BufSize` | Video peak (kb/s) and buffer (kbit) of both eyes. Default peak: what sound and subtitles leave of the read rate, at most 48000, or 60000 with `max` |
 | `-SubDepth` | Depth of the subtitles, -127 to 127: positive in front of the screen, 0 on it. Asked for when the source has any |
 | `-DiscRate` | Read rate of everything together in kb/s; replaces that of the target |
 | `-Split auto\|even\|1-99` | How the eyes share the peak |
-| `-Crf`, `-Preset`, `-TargetBitrate`, `-TwoPass` | [Quality, speed](#quality-speed-and-limits) or average bitrate, as in x264. Without them the encoder's preset decides: CRF 14, `slower` |
+| `-Crf`, `-Preset`, `-TargetBitrate`, `-TwoPass` | [Quality, speed](#quality-speed-and-limits) or average bitrate, as in x264. Without `-Crf`, `-TargetBitrate` and `-DiscSize`: two passes at 98 % of the peak. The script shows the size to expect and warns when it is more than a BD50 holds |
 | `-DiscSize BD25\|BD50` | Make the ISO [fit a disc](#fitting-a-disc) and use its room; also a size in GB. Replaces `-Crf` and `-TargetBitrate` |
 | `-Format` | 3D layout, when the file name does not tell, see below |
 | `-SwapEyes` | The input has the right eye first. Set by itself when the file name says `rl`; `-SwapEyes:$false` keeps the order |
@@ -364,7 +365,7 @@ What it does besides calling the encoder:
 
 1. Sound and subtitles are converted first, packed as on the disc and measured.
 2. The disc size, less 7 % margin, sound, subtitles and the overhead of the disc format, divided by the length of the film, is the video bitrate for both eyes together.
-3. The video is encoded in two passes at that average. The peak limits are the same as with `-Crf`.
+3. The video is encoded in two passes at that average. The peak limits are the same as without `-DiscSize`.
 4. The size of the video is checked before the ISO is made. If it does not fit, the second pass is repeated at a lower bitrate.
 
 The margin covers the inaccuracy of two-pass encoding: tests ended between 5 % under and 3 % over the target.

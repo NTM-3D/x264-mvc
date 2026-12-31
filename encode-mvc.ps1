@@ -38,7 +38,8 @@
   max: the most the Blu-ray 3D format allows, 48 Mb/s per eye and 64 Mb/s together (video 60 Mb/s, no deblocking).
   Sets -MaxBitrate, -BufSize and -DiscRate; each of them can still be given.
 .PARAMETER Crf
-  Picture quality: lower is better and larger. Default: that of the encoder's Blu-ray 3D preset, 14.
+  Picture quality: lower is better and larger. Without it, and without -TargetBitrate or -DiscSize, the video gets the
+  best quality the limits of the target allow: two passes at 98 % of the peak.
 .PARAMETER Preset
   How hard the encoder works, as in x264: medium, slower, veryslow ... Slower gives a smaller file at the same quality.
   Default: that of the encoder's Blu-ray 3D preset, slower.
@@ -50,7 +51,8 @@
 .PARAMETER TwoPass
   Encode twice, to spread the bits of -TargetBitrate better.
 .PARAMETER MaxBitrate
-  Video peak of both eyes in kb/s (default 40000, or 60000 with -Target max); any value you give is used as is.
+  Video peak of both eyes in kb/s; any value you give is used as is. Default: what sound and subtitles leave of the
+  read rate, at most 48000, or 60000 with -Target max.
 .PARAMETER BufSize
   Buffer of both eyes in kbit (default 20000).
 .PARAMETER Split
@@ -588,6 +590,7 @@ try {
     # picture, and its tables take 92 kB per second. A player reads 188 of the 192 bytes.
     $around = 92000 + 2 * 100 * $fpsMap[$fpsKey].Val
     $aroundKbps = $around * 8 / 1000 * 188 / 192
+    $seconds = $duration * $(if ($slow) { 1.001 } else { 1 })
     $others = 0
     $limited = -not $NoLimits -or $userPeak
     if ($limited -or $discBytes) {
@@ -615,6 +618,7 @@ try {
     # busiest stretch of sound and subtitles leaves. tsMuxeR can cap each view's clip on its own only, so each may use the
     # whole rate there, and Bd3dPacer.cs then holds the sum of both.
     $rateArgs = ''
+    $around = $others + 1e7 + $seconds * $around
     if ($limited) {
         $videoRoom = [int][math]::Floor($room * 184 / 188)
         if (-not $userPeak -and $Output -eq 'iso') {
@@ -637,14 +641,22 @@ try {
         # tsMuxeR sends pictures 500 ms ahead, which can overfill the player's 30 Mbit buffer.
         if ($Output -eq 'iso' -and -not $NoLimits) { $metaLines[0] += " --maxbitrate=$clipRate --vbv-len=300" }
         Write-Host "Video peak $MaxBitrate kb/s, buffer $BufSize kbit"
+        # No quality, bitrate or size asked for: use the whole rate. Two passes keep hard pictures much better there than CRF.
+        if (-not $NoLimits -and $TargetBitrate -le 0 -and $Crf -lt 0 -and -not $discBytes -and $X264Args -notmatch '--(crf|qp|pass|bitrate|mvc-combined-bitrate)\b') {
+            $TargetBitrate = [int](0.98 * $MaxBitrate)
+            $TwoPass = $true
+        }
+        if ($Output -eq 'iso' -and -not $discBytes -and $TargetBitrate -gt 0 -and $seconds -gt 0) {
+            $isoGuess = $around + $seconds * $TargetBitrate * 1000 / 8 * 192 / 184
+            Write-Host ("Size  : about {0:N1} GB" -f ($isoGuess / 1e9))
+            if ($isoGuess -gt 50050629632) { Write-Warning 'That is more than a BD50 holds. -DiscSize BD50 makes it fit.' }
+        }
     }
     else { Write-Host 'No bitrate limits' }
 
     # What the disc has left for the video; its file system takes 10 MB at most.
     if ($discBytes) {
         if ($duration -le 0) { throw 'The length of the source is unknown, so its share of a disc cannot be worked out.' }
-        $seconds = $duration * $(if ($slow) { 1.001 } else { 1 })
-        $around = $others + 1e7 + $seconds * $around
         # Two passes came out up to 3 % over the target in tests; 7 % margin keeps it to one round.
         $videoRoomBytes = ($discBytes * 0.93 - $around) * 184 / 192
         $videoMostBytes = ($discBytes * 0.998 - $around) * 184 / 192
