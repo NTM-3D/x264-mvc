@@ -69,7 +69,9 @@
   Depth of the subtitles, from -127 to 127: positive is in front of the screen, negative behind it, in pixels per eye;
   0 leaves them on the screen. Without it the script asks when the source has any. Text and image subtitles (PGS) of the
   shape of the disc picture are used, images of another size are scaled; those that cannot work on a disc are left out,
-  and the script names them.
+  and the script names them. Side-by-side image subtitles whose depth changes keep their own depth.
+.PARAMETER ChapterMinutes
+  The disc gets the chapters of the source. If it has none: one every this many minutes (default 5), 0 for none.
 .PARAMETER NoLimits
   For players or files that are not bound to the Blu-ray 3D format: no peak, buffer, level or mux rate limit
   (unless you set -MaxBitrate), and the source frame rate is kept unless -Fps is given.
@@ -106,6 +108,7 @@ param(
     [int]$DiscRate = 0,
     [string]$Preset = '',
     [Nullable[int]]$SubDepth = $null,
+    [ValidateRange(0, 1440)][int]$ChapterMinutes = 5,
     [string]$X264 = '',
     [string]$FfmpegDir = '',
     [string]$TsMuxer = '',
@@ -121,7 +124,7 @@ if ($null -ne $SubDepth -and [math]::Abs($SubDepth) -gt 127) { throw '-SubDepth 
 
 if (-not $InputFile) {
     Write-Host 'Usage: .\encode-mvc.ps1 <input> [-Format fsbs|hsbs|ftab|htab] [-SwapEyes] [-Output iso|mvc] [-OutDir dir]'
-    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-DiscSize BD25|BD50|GB] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-SubDepth -127..127] [-Name file]'
+    Write-Host '                        [-EyeHeight 1080|720] [-Fps auto|24000/1001|50|60000/1001|...] [-HighFps 720p|drop|blend] [-Crf n] [-Target disc|max] [-MaxBitrate kbps] [-BufSize kbit] [-TargetBitrate kbps] [-DiscSize BD25|BD50|GB] [-Split auto|even|1-99] [-DiscRate kbps] [-Preset name] [-SubDepth -127..127] [-ChapterMinutes n] [-Name file]'
     Write-Host '                        [-X264 path] [-FfmpegDir dir] [-TsMuxer path] [-TwoPass] [-NoLimits] [-X264Args "..."] [-IgnoreSar] [-KeepTemp]'
     Write-Host 'The 3D format is detected from the file name (e.g. movie.fsbs.mkv, movie_HTAB_RL.mp4) unless -Format is given.'
     exit
@@ -377,31 +380,54 @@ if (-not $NoLimits -and $EyeHeight -notin 720, 1080) { Write-Warning "$EyeHeight
 # Subtitles: the disc draws them flat and moves them by the depth of a 3D plane, which the encoder writes.
 $subs = @()
 $scaled = @()  # image tracks of the shape of the disc picture, but of another size
+$paired = @()  # image tracks with every line drawn side by side, once for each eye
 if ($Output -eq 'iso') {
     $subProbe = & $ffprobe -v error -select_streams s -show_entries stream=index,codec_name:stream_tags=title,language -of json "$inputFull" | ConvertFrom-Json
     $subStreams = @($subProbe.streams | Where-Object { $_ })
     # An image track tells its size in each picture only; look at a few minutes of the film.
     $pgsSize = @{}
-    if ($subStreams.codec_name -contains 'hdmv_pgs_subtitle') {
-        $places = @(0, 0.1, 0.3, 0.5, 0.7 | ForEach-Object { "$([int]($duration * $_))%+60" } | Select-Object -Unique) -join ','
-        $index = -1
-        & $ffprobe -v error -select_streams s -read_intervals $places -show_entries packet=stream_index,data -show_data -of default=noprint_wrappers=1 "$inputFull" | ForEach-Object {
-            if ($_ -match '^stream_index=(\d+)') { $index = [int]$matches[1] }
-            elseif (-not $pgsSize.ContainsKey($index) -and $_ -match '^0+: 16[0-9a-f]{2} [0-9a-f]{2}([0-9a-f]{2}) ([0-9a-f]{2})([0-9a-f]{2}) ([0-9a-f]{2})') {
-                $pgsSize[$index] = "$([Convert]::ToInt32($matches[1] + $matches[2], 16))x$([Convert]::ToInt32($matches[3] + $matches[4], 16))"
+    $pgsPair = @{}
+    $pgsStreams = @($subStreams | Where-Object { $_.codec_name -eq 'hdmv_pgs_subtitle' } | ForEach-Object { [int]$_.index })
+    if ($pgsStreams) {
+        Add-Type -Path (Join-Path $root 'tools\PgsScaler.cs') -IgnoreWarnings
+        $look = Join-Path ([System.IO.Path]::GetTempPath()) ("mvc_" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $look | Out-Null
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            foreach ($place in @(0, 0.1, 0.3, 0.5, 0.7 | ForEach-Object { [int]($duration * $_) } | Select-Object -Unique)) {
+                $lookArgs = @($pgsStreams | ForEach-Object { '-map', "0:$_", '-c', 'copy', '-t', '60', (Join-Path $look "${_}_$place.sup") })
+                & $ffmpeg -v fatal -y -ss $place -i $inputFull @lookArgs 2>&1 | Out-Null
             }
+            $ErrorActionPreference = $prevEap
+            foreach ($index in $pgsStreams) {
+                $seen = [PgsScaler]::Look([string[]]@(Get-ChildItem -LiteralPath $look -Filter "${index}_*.sup" | ForEach-Object { $_.FullName }))
+                if ($seen[0]) { $pgsSize[$index] = "$($seen[0])x$($seen[1])" }
+                $pgsPair[$index] = $seen[2] -eq 1
+            }
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+            Remove-Item -LiteralPath $look -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
     foreach ($t in $subStreams) {
         $label = "$($t.index + 1)$(if ($t.tags.language) { " $($t.tags.language)" })$(if ($t.tags.title) { " '$($t.tags.title)'" })"
         $size = if ($pgsSize[[int]$t.index]) { $pgsSize[[int]$t.index] -split 'x' }
+        # Each half of a side-by-side track is a whole picture, squeezed to half the width or not.
+        $pair = $pgsPair[[int]$t.index] -and (([int]$size[0] * $canvasH -eq [int]$size[1] * $canvasW) -or ([int]$size[0] * $canvasH -eq 2 * [int]$size[1] * $canvasW))
         $why = if ($t.codec_name -notin 'subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text', 'hdmv_pgs_subtitle') { "a disc cannot hold $($t.codec_name)" }
+        elseif ($pair -and $subs.Count -lt 32) { '' }
         elseif ($t.tags.title -match '(?<![a-z0-9])3D(?![a-z0-9])') { 'made for 3D files, it would show twice on a disc' }
         elseif ($size -and [int]$size[0] * $canvasH -ne [int]$size[1] * $canvasW) { "images for $($size -join 'x'), another shape than the ${canvasW}x$canvasH of the disc" }
         elseif ($subs.Count -eq 32) { 'a disc has room for 32' }
         if ($why) { Write-Warning "Subtitle track $label left out: $why."; continue }
         $subs += [int]$t.index
-        if ($size -and [int]$size[1] -ne $canvasH) {
+        if ($pair) {
+            $paired += [int]$t.index
+            Write-Host "Subtitle track $label is side by side and becomes one line for both eyes."
+        }
+        elseif ($size -and [int]$size[1] -ne $canvasH) {
             $scaled += [int]$t.index
             Write-Host "Subtitle track $label is scaled from $($size -join 'x') to ${canvasW}x$canvasH."
         }
@@ -480,6 +506,7 @@ $OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("mvc_" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
 $failed = $false
+$ownPlanes = @{}  # 3D plane -> first picture and depth of each line, in turn
 
 function Format-Bat([string]$s) { $s -replace '%', '%%' }
 
@@ -513,23 +540,21 @@ try {
         $mvcFwd = $mvcTemp -replace '\\', '/'
         $metaPath = Join-Path $temp 'remux.meta'
         $metaLines = @('MUXOPT --blu-ray')  # completed below, with the read rate
-        # The preset writes every message itself; tsMuxeR would only replace them with other values.
-        $insert = if ($NoLimits -and -not $subPlane) { ', insertSEI' } else { '' }
         # tsMuxeR numbers a combined AVC/MVC track's MVC part 1 and its AVC part 2.
-        $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux$insert"
-        $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux$insert"
+        $metaLines += "V_MPEG4/ISO/AVC, $mvcFwd, subTrack=2, fps=$fpsMux"
+        $metaLines += "V_MPEG4/ISO/MVC, $mvcFwd, subTrack=1, fps=$fpsMux"
         # Audio codecs a Blu-ray player accepts; anything else is converted to AC-3 at its maximum bitrate.
         $audioFilter = "aresample=48000,$(if ($slow) { 'asetrate=47952,' })aresample=48000:async=1:first_pts=0"
         $bdAudio = 'A_AC3|A_EAC3|A_DTS|A_LPCM'
         # Everything that has to be converted, read from the source in one go for each kind.
         # Text subtitles go to tsMuxeR as files: only there it draws lines that overlap in time together. Out of an MKV it
         # writes the second one after the first has ended, up to seconds late.
-        $retime = @($tracks | Where-Object { ([int]$_.Id - 1) -in $subs -and $_.Codec -match '^S_' -and ($slow -or $_.Codec -match '^S_TEXT' -or ([int]$_.Id - 1) -in $scaled) })
+        $retime = @($tracks | Where-Object { ([int]$_.Id - 1) -in $subs -and $_.Codec -match '^S_' -and ($slow -or $_.Codec -match '^S_TEXT' -or ([int]$_.Id - 1) -in ($scaled + $paired)) })
         $convert = @($tracks | Where-Object { $_.Codec -match '^A_' -and ($slow -or ($_.Codec -notmatch "^($bdAudio)" -and -not ($_.Codec -eq 'A_MLP' -and $_.Type -eq 'TRUE-HD'))) })
         $subArgs = @($retime | ForEach-Object {
             $index = [int]$_.Id - 1
             $codec = ($subStreams | Where-Object { [int]$_.index -eq $index }).codec_name
-            if ($index -in $scaled) { '-map', "0:$index", '-c', 'copy', (Join-Path $temp "images_$($_.Id).sup") }
+            if ($index -in ($scaled + $paired)) { '-map', "0:$index", '-c', 'copy', (Join-Path $temp "images_$($_.Id).sup") }
             elseif ($_.Codec -notmatch '^S_TEXT') { '-map', "0:$index", '-c', 'copy', (Join-Path $temp "subs_$($_.Id).mkv") }
             else { '-map', "0:$index", '-c:s', $(if ($codec -eq 'subrip') { 'copy' } else { 'srt' }), (Join-Path $temp "subs_$($_.Id).srt") }
         })
@@ -547,7 +572,7 @@ try {
                 if (([int]$t.Id - 1) -notin $subs) { continue }
                 # tsMuxeR draws text as pictures and needs the picture size for that. Its own letters are tiny and touch the edge.
                 if ($t.Codec -match '^S_TEXT') { $lang += ", video-width=$canvasW, video-height=$canvasH, fps=$fpsMux, font-name=Arial, font-size=$([int]($canvasH / 20)), font-border=3, bottom-offset=$([int]($canvasH / 22))" }
-                if ($subPlane) { $lang += ', 3d-plane=0' }
+                if ($subPlane -and ([int]$t.Id - 1) -notin $paired) { $lang += ', 3d-plane=0' }
             }
             if ($t.Codec -match '^S_TEXT') {
                 $srt = Join-Path $temp "subs_$($t.Id).srt"
@@ -559,13 +584,30 @@ try {
                 $metaLines += "S_TEXT/UTF8, $($srt -replace '\\', '/')$lang"
                 continue
             }
-            if (([int]$t.Id - 1) -in $scaled) {
+            if (([int]$t.Id - 1) -in ($scaled + $paired)) {
                 $images = Join-Path $temp "images_$($t.Id).sup"
                 $sup = Join-Path $temp "subs_$($t.Id).sup"
                 # The number of the frame rate in H.264 on a disc.
                 $rateCode = switch ([math]::Round($fpsMap[$fpsKey].Val, 2)) { 23.98 { 1 } 24 { 2 } 25 { 3 } 29.97 { 4 } 50 { 6 } 59.94 { 7 } default { 8 } }
-                try { Add-Type -Path (Join-Path $root 'tools\PgsScaler.cs') -IgnoreWarnings; [void][PgsScaler]::Run($images, $sup, $canvasW, $canvasH, $rateCode) }
-                catch { $failed = $true; throw "Scaling subtitle track $($t.Id) failed: $($_.Exception.Message). Files kept in $temp" }
+                try {
+                    if (([int]$t.Id - 1) -in $scaled) { [void][PgsScaler]::Run($images, $sup, $canvasW, $canvasH, $rateCode) }
+                    else { $lineDepths = [PgsScaler]::Join($images, $sup, $canvasW, $canvasH, $rateCode, $fpsMap[$fpsKey].Val) }
+                }
+                catch { $failed = $true; throw "Converting subtitle track $($t.Id) failed: $($_.Exception.Message). Files kept in $temp" }
+                if (([int]$t.Id - 1) -in $paired) {
+                    $range = @(for ($i = 1; $i -lt $lineDepths.Count; $i += 2) { $lineDepths[$i] }) | Measure-Object -Minimum -Maximum
+                    # A difference of one pixel is rounding. Plane 0 is for the depth of -SubDepth, the others for one track each.
+                    if ($range.Count -and $range.Maximum - $range.Minimum -gt 1 -and $ownPlanes.Count -lt 31) {
+                        $plane = $ownPlanes.Count + 1
+                        $ownPlanes[$plane] = $lineDepths
+                        $lang += ", 3d-plane=$plane"
+                        Write-Host "Subtitle track $($t.Id) keeps its own depth, $($range.Minimum) to $($range.Maximum), on 3D plane $plane"
+                    }
+                    else {
+                        if ($subPlane) { $lang += ', 3d-plane=0' }
+                        Write-Host "Subtitle track $($t.Id) has one depth and gets that of -SubDepth"
+                    }
+                }
                 $metaLines += "$($t.Codec), $($sup -replace '\\', '/')$lang"
                 continue
             }
@@ -601,6 +643,37 @@ try {
                 continue
             }
             $metaLines += "$($t.Codec), $inputFwd, track=$($t.Id)$lang"
+        }
+        # The preset writes every message itself; tsMuxeR would only replace them with other values.
+        if ($NoLimits -and -not $subPlane -and -not $ownPlanes.Count) { foreach ($i in 1, 2) { $metaLines[$i] += ', insertSEI' } }
+    }
+
+    # Each depth starts on the first picture of its line and stays until the next line, as on commercial discs: a player may
+    # show a line a little longer than its time.
+    if ($ownPlanes.Count) {
+        $frames = [int][math]::Ceiling(($duration * 1.001 + 60) * $fpsMap[$fpsKey].Val)
+        $details = foreach ($plane in $ownPlanes.Keys | Sort-Object) {
+            $d = $ownPlanes[$plane]
+            $from = 0
+            $parts = for ($i = 0; $i -lt $d.Count; $i += 2) {
+                $to = if ($i + 2 -lt $d.Count) { $d[$i + 2] - 1 } else { $frames - 1 }
+                if ($to -ge $from) { "{`"start_frame`":$from,`"end_frame`":$to,`"depth`":$($d[$i + 1])}"; $from = $to + 1 }
+            }
+            "`"$plane`":{`"plane_id`":$plane,`"frame_rate`":$rateCode,`"num_frames`":$frames,`"segments`":[$($parts -join ',')]}"
+        }
+        $planeFile = Join-Path $temp 'planes.json'
+        [System.IO.File]::WriteAllText($planeFile, "{`"format`":`"3dplaneforge-planes`",`"version`":1,`"frame_rate`":$rateCode,`"num_frames`":$frames,`"planes_details`":{$($details -join ',')}}", (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    if ($Output -eq 'iso') {
+        $chapterProbe = & $ffprobe -v error -show_entries chapter=start_time -of json "$inputFull" | ConvertFrom-Json
+        $stretched = if ($slow) { 1.001 } else { 1 }
+        $chapters = @($chapterProbe.chapters | Where-Object { $_ } | ForEach-Object { [double]::Parse($_.start_time, [Globalization.CultureInfo]::InvariantCulture) * $stretched } | Where-Object { $_ -gt 0 -and $_ -lt $duration * $stretched - 1 })
+        $own = $chapters.Count -gt 0
+        if (-not $own -and $ChapterMinutes) { $chapters = @(for ($at = 60 * $ChapterMinutes; $at -lt $duration - 1; $at += 60 * $ChapterMinutes) { $at }) }
+        if ($chapters) {
+            $metaLines[0] += " --custom-chapters=" + ((@(0) + $chapters | ForEach-Object { [TimeSpan]::FromMilliseconds([math]::Round($_ * 1000)).ToString('hh\:mm\:ss\.fff') }) -join ';')
+            Write-Host "Chapters: $($chapters.Count + 1), $(if ($own) { 'from the source' } else { "one every $ChapterMinutes min" })"
         }
     }
 
@@ -683,13 +756,14 @@ try {
         Write-Host ("Disc  : {0:N2} GB; sound and subtitles take {1:N2} GB, which leaves {2} kb/s for the video" -f ($discBytes / 1e9), ($others / 1e9), $TargetBitrate)
         if ($TargetBitrate -lt 4000) { throw 'That is too little for both eyes. Use a larger disc or a source with fewer sound tracks.' }
         # Two-pass needs room between the average and the peak to spread the bits.
-        if ((-not $NoLimits -or $userPeak) -and $TargetBitrate -gt 0.9 * $MaxBitrate) {
-            $TargetBitrate = [int](0.9 * $MaxBitrate)
+        if ((-not $NoLimits -or $userPeak) -and $TargetBitrate -gt 0.98 * $MaxBitrate) {
+            $TargetBitrate = [int](0.98 * $MaxBitrate)
             Write-Host "        More than the peak of the disc allows; the video gets $TargetBitrate kb/s and the disc is not filled."
         }
     }
 
-    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' })$(if ($Preset) { " --preset $Preset" }) --force-cfr --output-csp i420$(if ($TargetBitrate -gt 0) { " --mvc-combined-bitrate $TargetBitrate" } elseif ($Crf -ge 0) { " --crf $($Crf.ToString([Globalization.CultureInfo]::InvariantCulture))" })$(if ($subPlane) { " --mvc-plane 0:$SubDepth" })$rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 $X264Args"
+    $planeArgs = if ($ownPlanes.Count) { " --mvc-plane-json `"$(Format-Bat $planeFile)`"" } else { '' }
+    $encodeArgs = "--demuxer raw --input-res $res --input-csp i420 --fps $fpsX264 $presetArgs --mvc-layout $($layout.Layout)$(if ($SwapEyes) { ' --mvc-swap-eyes' })$(if ($Preset) { " --preset $Preset" }) --force-cfr --output-csp i420$(if ($TargetBitrate -gt 0) { " --mvc-combined-bitrate $TargetBitrate" } elseif ($Crf -ge 0) { " --crf $($Crf.ToString([Globalization.CultureInfo]::InvariantCulture))" })$(if ($subPlane) { " --mvc-plane 0:$SubDepth" })$planeArgs$rateArgs --colorprim bt709 --transfer bt709 --colormatrix bt709 $X264Args"
     $inputArgs = "-i `"$(Format-Bat $inputFull)`""
     $stripSei = ''
     # Some ffmpeg builds reject H.264 streams that carry both container and in-band stereo metadata; the SEI is not needed for decoding.

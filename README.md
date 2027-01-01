@@ -324,6 +324,7 @@ For players that can do more, or files that never go on a disc:
 | `-Target disc\|max` | The limits: `disc` (default) uses `--mvc-bluray3d` and 48 Mb/s for everything, `max` uses `--mvc-bluray3d-max` and 64 Mb/s |
 | `-MaxBitrate`, `-BufSize` | Video peak (kb/s) and buffer (kbit) of both eyes. Default peak: what sound and subtitles leave of the read rate, at most 48000, or 60000 with `max` |
 | `-SubDepth` | Depth of the subtitles, -127 to 127: positive in front of the screen, 0 on it. Asked for when the source has any |
+| `-ChapterMinutes` | Chapters for a source without any: one every this many minutes (default 5), 0 for none |
 | `-DiscRate` | Read rate of everything together in kb/s; replaces that of the target |
 | `-Split auto\|even\|1-99` | How the eyes share the peak |
 | `-Crf`, `-Preset`, `-TargetBitrate`, `-TwoPass` | [Quality, speed](#quality-speed-and-limits) or average bitrate, as in x264. Without `-Crf`, `-TargetBitrate` and `-DiscSize`: two passes at 98 % of the peak. The script shows the size to expect and warns when it is more than a BD50 holds |
@@ -356,7 +357,8 @@ What it does besides calling the encoder:
 - **Frame rate:** picks one the 3D format has. 24 fps and 60 fps sources play 0.1 % slower, with sound (as AC-3) and subtitles to match; no picture is dropped.
 - **Sources above 24 fps:** the 3D format has 1920x1080 at 23.976 fps only. `-HighFps 720p` keeps every picture at 1280x720. `drop` and `blend` keep 1920x1080: `drop` leaves pictures out (sharp, less even motion), `blend` averages them (even motion, softer where things move). Without the option the script asks before it starts; when nobody can answer, as in a scheduled job, it stops and says so.
 - **Sound:** copies what a disc can hold and converts other sound to AC-3 640 kb/s. TrueHD from MKV files gets the AC-3 part it needs on a disc (`tools/TrueHdCore.cs`).
-- **Subtitles:** text (drawn as pictures by tsMuxeR) and image subtitles (PGS) go on 3D plane 0 with the depth of `-SubDepth`; without it the script asks before it starts. Positive is in front of the screen, in pixels per eye. Images of another size but the same shape, such as 1920x1080 for a 1280x720 disc, are scaled (`tools/PgsScaler.cs`). What cannot work on a disc is left out, and the script says which tracks and why: images of another shape than the disc picture, tracks drawn for both eyes (`3D` in their title), formats a disc does not have, and everything after the first 32 tracks, the most a disc can hold.
+- **Subtitles:** text (drawn as pictures by tsMuxeR) and image subtitles (PGS) go on 3D plane 0 with the depth of `-SubDepth`; without it the script asks before it starts. Positive is in front of the screen, in pixels per eye. Images of another size but the same shape, such as 1920x1080 for a 1280x720 disc, are scaled (`tools/PgsScaler.cs`). Side-by-side image subtitles become one line for both eyes: a track whose depth changes keeps its own depth, on a 3D plane of its own; one with a single depth gets that of `-SubDepth`. What cannot work on a disc is left out, and the script says which tracks and why: images of another shape than the disc picture, other tracks drawn for both eyes (`3D` in their title), formats a disc does not have, and everything after the first 32 tracks, the most a disc can hold.
+- **Chapters:** those of the source, or one every 5 minutes if it has none (`-ChapterMinutes`).
 - **Read rate:** holds video, sound and overhead of both views together to the target's total. Where the clips ask for more, packets are sent earlier, never later; only arrival times and clock references in the ISO change (`tools/Bd3dPacer.cs`). It also measures how much video a player has to store ahead, and warns above the 30 Mbit it must have room for.
 
 ### Fitting a disc
@@ -374,7 +376,7 @@ The margin covers the inaccuracy of two-pass encoding: tests ended between 5 % u
 | --- | --- | --- |
 | Bytes | 25,025,314,816 | 50,050,629,632 |
 
-The average is limited to 90 % of the peak, so a short film may not fill a BD50. With less than 4 Mb/s left for the video, the script stops before encoding. The temporary files need about as much room as the ISO.
+The average is limited to 98 % of the peak, so a short film may not fill a BD50. With less than 4 Mb/s left for the video, the script stops before encoding. The temporary files need about as much room as the ISO.
 
 **The patched tsMuxeR:** `tools/tsmuxer-3d.patch` (for 4.0.0) fixes three things in tsMuxeR:
 
