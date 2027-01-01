@@ -1027,6 +1027,7 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "      --mvc-plane-force                 Write depth 0, which is not valid, as +1\n" );
     H0( "      MVC --pass 1/2 uses --stats.base and --stats.dependent; pass 1 emits no video\n" );
     H0( "      --mvc-serial               Code the views in turn, not at the same time (diagnostics)\n" );
+    H0( "      --mvc-pipeline-depth <1-8>  Accepted for compatibility, has no effect\n" );
     H0( "      MVC supports raw Annex-B output and progressive 8-bit 4:2:0.\n\n" );
 }
 
@@ -1088,6 +1089,7 @@ typedef enum
     OPT_MVC_COMBINED_VBV_MAXRATE,
     OPT_MVC_COMBINED_VBV_BUFSIZE,
     OPT_MVC_SERIAL,
+    OPT_MVC_PIPELINE_DEPTH,
     OPT_MVC_NO_BLURAY_COMPAT,
     OPT_MVC_SWAP_EYES,
     OPT_MVC_NO_EMPTY_PLANES,
@@ -1127,6 +1129,7 @@ static struct option long_options[] =
     { "mvc-combined-vbv-maxrate", required_argument, NULL, OPT_MVC_COMBINED_VBV_MAXRATE },
     { "mvc-combined-vbv-bufsize", required_argument, NULL, OPT_MVC_COMBINED_VBV_BUFSIZE },
     { "mvc-serial",           no_argument,       NULL, OPT_MVC_SERIAL },
+    { "mvc-pipeline-depth",   required_argument, NULL, OPT_MVC_PIPELINE_DEPTH },
     { "mvc-no-bluray-compat", no_argument, NULL, OPT_MVC_NO_BLURAY_COMPAT },
     { "mvc-swap-eyes", no_argument, NULL, OPT_MVC_SWAP_EYES },
     { "mvc-no-empty-planes", no_argument, NULL, OPT_MVC_NO_EMPTY_PLANES },
@@ -1694,6 +1697,16 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
                 }
                 break;
             case OPT_MVC_SERIAL: b_mvc_option = 1; opt->mvc.serial_mode = 1; break;
+            case OPT_MVC_PIPELINE_DEPTH:
+            {
+                /* The dependent view is always one picture behind; there is no queue to size. */
+                char *end;
+                long value = strtol( optarg, &end, 10 );
+                FAIL_IF_ERROR( !*optarg || *end || value < 1 || value > 8,
+                               "MVC pipeline depth must be between 1 and 8\n" );
+                b_mvc_option = 1;
+                break;
+            }
             case OPT_MVC_NO_BLURAY_COMPAT: b_mvc_option = 1; opt->mvc.bluray_compat = 0; break;
             case OPT_MVC_SWAP_EYES: b_mvc_option = 1; opt->mvc.swap_eyes = 1; break;
             case OPT_MVC_NO_EMPTY_PLANES: b_mvc_option = 1; opt->mvc.empty_planes = 0; break;

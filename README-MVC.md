@@ -100,6 +100,7 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-no-joint-ratecontrol` | Keep the separate target rates of the views in the second pass |
 | `--mvc-rc-trace FILE` | Write the size of every picture pair and the buffer fill as CSV |
 | `--mvc-serial` | Code the views in turn instead of at the same time (diagnostics) |
+| `--mvc-pipeline-depth` | Accepted for compatibility, has no effect |
 
 All inter-view prediction is **enabled by default**, and flags are processed
 in their command-line order. The plain x264 `--frames` flag counts stereo
