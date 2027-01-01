@@ -1000,7 +1000,7 @@ static void help( x264_param_t *defaults, int longhelp )
     H0( "      --mvc-dependent-vbv-maxrate <kbps>  Dependent-view VBV peak (default: base peak)\n" );
     H0( "      --mvc-dependent-vbv-bufsize <kbit>  Dependent-view VBV buffer (default: base buffer)\n" );
     H0( "      --mvc-no-inter            Disable cross-view prediction for all picture types\n" );
-    H0( "      --mvc-inter               Enable cross-view prediction for all types (default: I and P)\n" );
+    H0( "      --mvc-inter               Enable cross-view prediction for all types (default)\n" );
     H0( "      --mvc-no-inter-i/p/b      Disable I, P, or B cross-view prediction individually\n" );
     H0( "      --mvc-inter-i/p/b         Re-enable I, P, or B individually\n" );
     H0( "      --mvc-no-joint-ratecontrol  Retain separate target rates in MVC pass 2\n" );
@@ -1584,7 +1584,7 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
 
     memset( &input_opt, 0, sizeof(cli_input_opt_t) );
     memset( &output_opt, 0, sizeof(cli_output_opt_t) );
-    opt->mvc.prediction_mask = opt->mvc.bluray3d ? 7 : 3;
+    opt->mvc.prediction_mask = 7;
     opt->mvc.bluray_compat = opt->mvc.empty_planes = 1;
     input_opt.bit_depth = 8;
     input_opt.input_range = input_opt.output_range = param->vui.b_fullrange = RANGE_AUTO;

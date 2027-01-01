@@ -67,7 +67,7 @@ x264 --mvc --mvc-layout frames -o stereo.264 alternating.y4m
 x264 --mvc --mvc-layout separate --mvc-right right.y4m \
     --preset medium --crf 21 -o stereo.264 left.y4m
 
-# Disable MVC I/IDR prediction without disabling P
+# Disable MVC I/IDR prediction without disabling P and B
 x264 --mvc --mvc-no-inter-i -o stereo.264 stereo_sbs.y4m
 
 # Turn all inter-view prediction off, then enable only P-pictures
@@ -101,8 +101,7 @@ x264 --mvc --mvc-no-inter --mvc-inter-p \
 | `--mvc-rc-trace FILE` | Write the size of every picture pair and the buffer fill as CSV |
 | `--mvc-serial` | Code the views in turn instead of at the same time (diagnostics) |
 
-Inter-view prediction for I and P pictures is **enabled by default**; B pictures are optional (`--mvc-inter-b`) and
-on in the Blu-ray 3D presets. Flags are processed
+All inter-view prediction is **enabled by default**, and flags are processed
 in their command-line order. The plain x264 `--frames` flag counts stereo
 **pairs** in MVC mode; `--fps` specifies the output rate of stereo pairs.
 Alternating-eye input halves the detected per-frame rate unless `--fps`
